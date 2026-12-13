@@ -1,7 +1,10 @@
 //! Durable complete-transaction anchors: enrollment, chain links, snapshot
 //! survival, trim retention and detection of a tampered predecessor link.
-//! The digest is the commitment the writer published; replay restores the
-//! logged anchor verbatim rather than re-deriving it from remapped symbols.
+//! The digest covers the transaction's canonical payload — symbol ids replaced
+//! by first-appearance ordinals — so a WAL replay that re-interns names under
+//! new ids does not change it, and it does not depend on the predecessor, so
+//! trimming history below the floor leaves retained anchors verifiable.
+//! Replay restores the logged anchor verbatim rather than re-deriving it.
 
 const std = @import("std");
 const lattice = @import("lattice");
@@ -103,9 +106,9 @@ test "lcf anchors cover complete transactions and survive snapshot and trim" {
     const captured = (try snap.readChangefeedAnchor(null)).?;
     try std.testing.expectEqualSlices(u8, &a2.digest, &captured.digest);
 
-    // Trim up to the start of the second transaction: the first anchor stays
-    // below the floor only as the chain's predecessor, while the second still
-    // covers every retained event, so the retained prefix stays certified.
+    // Trim up to the start of the second transaction: the first transaction is
+    // no longer wholly retained, so its anchor goes with it; the second still
+    // covers every retained event and verifies on its own.
     _ = try changefeed.trimBelow(trees(snap), allocator, 4, std.math.maxInt(u64));
     try std.testing.expect((try snap.readChangefeedAnchor(3)) == null);
     const at5 = (try snap.readChangefeedAnchor(5)).?;
@@ -114,25 +117,66 @@ test "lcf anchors cover complete transactions and survive snapshot and trim" {
     try std.testing.expect(status.intact);
 
     // Trim inside the second transaction: its anchor goes, and the retained
-    // tail at sequence 5 is uncertified. The chain links through the
-    // predecessor below the floor, so only the coverage rule reports it.
+    // tail at sequence 5 has no boundary, so the audit reports the unanchored
+    // prefix rather than a broken chain link.
     _ = try changefeed.trimBelow(trees(snap), allocator, 5, std.math.maxInt(u64));
     try std.testing.expect((try snap.readChangefeedAnchor(5)) == null);
     status = try snap.changefeedAnchorStatus();
     try std.testing.expect(!status.intact);
-    try std.testing.expectEqualStrings("unanchored prefix", status.reason.?);
+    try std.testing.expectEqualStrings("no anchor", status.reason.?);
 
-    // The next transaction links to the retained predecessor, not to the
-    // boundary whose prefix was dropped. The uncertified tail remains
+    // The next transaction starts a new chain link (the trimmed predecessor
+    // is gone, so it links to the zero digest). The uncertified tail remains
     // uncertified: only a new trusted snapshot can reconcile it.
     try commitUnlabelled(snap, 2);
     const a3 = (try snap.readChangefeedAnchor(null)).?;
     try expectAnchor(a3, 6, 7, 2);
-    try std.testing.expectEqualSlices(u8, &a1.digest, &a3.previous_digest);
+    try std.testing.expect(zeroDigest(a3));
     status = try snap.changefeedAnchorStatus();
     try std.testing.expect(!status.intact);
     try std.testing.expectEqualStrings("unanchored prefix", status.reason.?);
     try std.testing.expectEqualSlices(u8, &a3.digest, &status.latest.?.digest);
+}
+
+test "lcf a trim that cuts a transaction keeps later anchors verifiable" {
+    const allocator = std.testing.allocator;
+    const path = "lcfz_anchor_trim_cut.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    var db = try open(path, .keep_all);
+    defer db.close();
+    try db.enableChangeTransactions();
+    try db.enableChangefeedAnchors();
+    // Four transactions: sequences 1, 2, 3-4, 5.
+    try commitUnlabelled(db, 1);
+    try commitUnlabelled(db, 1);
+    try commitUnlabelled(db, 2);
+    try commitUnlabelled(db, 1);
+    const a4 = (try db.readChangefeedAnchor(4)).?;
+    try expectAnchor(a4, 3, 4, 2);
+    const a5 = (try db.readChangefeedAnchor(null)).?;
+    try expectAnchor(a5, 5, 5, 1);
+
+    // Cut inside the third transaction: its anchor goes, the retained tail at
+    // sequence 4 is unanchored, and the fourth anchor keeps its digest — the
+    // chain is truncated at the floor, not linked through a deleted anchor.
+    _ = try changefeed.trimBelow(trees(db), allocator, 4, std.math.maxInt(u64));
+    const at5 = (try db.readChangefeedAnchor(5)).?;
+    try std.testing.expectEqualSlices(u8, &a5.digest, &at5.digest);
+    var status = try db.changefeedAnchorStatus();
+    try std.testing.expect(!status.intact);
+    try std.testing.expectEqualStrings("unanchored prefix", status.reason.?);
+
+    // Trimming up to the start of the fourth transaction certifies the
+    // retained prefix again, with the fourth anchor verifiable on its own.
+    _ = try changefeed.trimBelow(trees(db), allocator, 5, std.math.maxInt(u64));
+    try std.testing.expect((try db.readChangefeedAnchor(4)) == null);
+    const at5b = (try db.readChangefeedAnchor(5)).?;
+    try std.testing.expectEqualSlices(u8, &a5.digest, &at5b.digest);
+    status = try db.changefeedAnchorStatus();
+    try std.testing.expect(status.intact);
+    try std.testing.expectEqualSlices(u8, &a5.digest, &status.latest.?.digest);
 }
 
 test "lcf anchor enrollment refuses a prefix that begins inside a transaction" {

@@ -157,6 +157,78 @@ test "lcf a transaction that interns a label and logs an event naming it replays
     try expectEvents(db, &expected);
 }
 
+test "lcf an anchored transaction keeps its digest when replay remaps symbol ids" {
+    const allocator = std.testing.allocator;
+    var fs = FaultVfs.init(allocator);
+    defer fs.deinit();
+
+    var ids_before: [3]u16 = undefined;
+    var digest_before: [32]u8 = undefined;
+    var image = blk: {
+        var db = try open(allocator, &fs, true);
+        defer db.close();
+        try db.enableChangeTransactions();
+        try db.enableChangefeedAnchors();
+
+        // Interns three names, then rolls back. The names stay in the
+        // symbol table in memory; nothing about them is logged.
+        var ghost = try db.beginTransaction(.read_write);
+        const g = try db.createNode(&ghost, &.{"Ghost"});
+        try db.setNodeProperty(&ghost, g, "phantom", .{ .int_val = 1 });
+        _ = try db.createEdgeAndGetId(&ghost, g, g, "HAUNTS");
+        try db.abortTransaction(&ghost);
+
+        // Interns new names and logs events that refer to them by id.
+        var txn = try db.beginTransaction(.read_write);
+        const a = try db.createNode(&txn, &.{"Person"});
+        try db.setNodeProperty(&txn, a, "name", .{ .string_val = "Ada" });
+        const b = try db.createNode(&txn, &.{});
+        _ = try db.createEdgeAndGetId(&txn, a, b, "KNOWS");
+        try db.commitTransaction(&txn);
+
+        ids_before = .{
+            try db.symbol_table.lookup("Person"),
+            try db.symbol_table.lookup("name"),
+            try db.symbol_table.lookup("KNOWS"),
+        };
+        digest_before = (try db.readChangefeedAnchor(null)).?.digest;
+        // Killed before anything but the log reached the disk.
+        break :blk try killImage(allocator, &fs);
+    };
+    defer image.deinit(allocator);
+
+    var restored = try FaultVfs.initFromImage(allocator, &image);
+    defer restored.deinit();
+    var db = try open(allocator, &restored, false);
+    defer db.close();
+
+    // The rolled-back names are gone, so the committed ones moved to other
+    // ids, and replay re-encoded the events under them.
+    try std.testing.expectError(error.NotFound, db.symbol_table.lookup("Ghost"));
+    const ids_after = [_]u16{
+        try db.symbol_table.lookup("Person"),
+        try db.symbol_table.lookup("name"),
+        try db.symbol_table.lookup("KNOWS"),
+    };
+    for (ids_before, ids_after) |before, after| try std.testing.expect(before != after);
+
+    // The anchor was restored verbatim from the log, and its canonical digest
+    // still recomputes from the remapped events.
+    const anchor = (try db.readChangefeedAnchor(null)).?;
+    try std.testing.expectEqualSlices(u8, &digest_before, &anchor.digest);
+    const status = try db.changefeedAnchorStatus();
+    try std.testing.expect(status.intact);
+
+    const expected = [_][2][]const u8{
+        .{ "node.insert", "" },
+        .{ "node.label_add", "Person" },
+        .{ "node.property_set", "name" },
+        .{ "node.insert", "" },
+        .{ "edge.insert", "KNOWS" },
+    };
+    try expectEvents(db, &expected);
+}
+
 test "lcf complete batches remain complete at every retention process-kill cut" {
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |whole| {

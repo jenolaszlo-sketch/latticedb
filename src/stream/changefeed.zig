@@ -512,16 +512,24 @@ const anchor_flag_key = "\x00changefeed.anchors";
 // or before a reader's position.
 const anchor_prefix = "\x00changefeed.anchor.";
 
-pub const ANCHOR_VERSION: u8 = 1;
+pub const ANCHOR_VERSION: u8 = 2;
+/// Digest domain, versioned with the record: v2 canonicalizes each event by
+/// the ordinal of its symbol's first appearance in the transaction, so a
+/// replay that re-interns names under different ids does not change a digest.
+pub const ANCHOR_DIGEST_DOMAIN = "lattice.changefeed.anchor.v2";
 /// version, first, last, count, previous digest, digest.
 pub const ANCHOR_BYTES: usize = 1 + 8 + 8 + 8 + 32 + 32;
 
 /// The durable identity of one complete committed graph transaction in the
-/// changefeed. `digest` covers the canonical ordered event payload and every
-/// field the writer had before the transaction; `previous_digest` links it to
-/// the anchor immediately before it. The digest is computed before symbol
-/// interning is remapped, and recovery restores the logged anchor verbatim,
-/// so a replay that gives symbols new ids does not change it.
+/// changefeed. `digest` covers the transaction's canonical event payload:
+/// each event with its symbol id replaced by the ordinal of the symbol's
+/// first appearance in the transaction, so it depends only on the logical
+/// content, not on the physical ids a WAL replay may assign after a crash.
+/// `previous_digest` links the anchor to the one immediately before it; the
+/// audit checks the link when both anchors are retained, but it is not an
+/// input to the digest, so a retained anchor stays verifiable from retained
+/// data alone even after the history before the floor was trimmed. Recovery
+/// restores the logged anchor verbatim.
 pub const Anchor = struct {
     first_sequence: u64,
     last_sequence: u64,
@@ -620,27 +628,68 @@ fn insertAnchor(trees: store.TreeSet, anchor: Anchor) Error!void {
     trees.meta.put(key, &value) catch |err| return mapBTreeError(err);
 }
 
-fn digestBatch(batch: *const Batch, previous_digest: [32]u8) [32]u8 {
+fn digestInit() std.crypto.hash.sha2.Sha256 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("lattice.changefeed.anchor.v1");
+    hasher.update(ANCHOR_DIGEST_DOMAIN);
+    hasher.update(&[_]u8{ANCHOR_VERSION});
+    return hasher;
+}
+
+fn digestField(hasher: *std.crypto.hash.sha2.Sha256, value: u64) void {
     var field: [8]u8 = undefined;
-    std.mem.writeInt(u64, &field, batch.first_sequence, .little);
+    std.mem.writeInt(u64, &field, value, .little);
     hasher.update(&field);
-    std.mem.writeInt(u64, &field, @intCast(batch.count()), .little);
-    hasher.update(&field);
-    hasher.update(&previous_digest);
+}
+
+/// Canonicalize one stored event for the digest: its symbol id is replaced by
+/// the ordinal of the symbol's first appearance in the transaction, so the
+/// digest does not depend on the physical ids a WAL replay may assign.
+fn canonicalEvent(
+    allocator: Allocator,
+    ranks: *std.AutoHashMapUnmanaged(u16, u16),
+    bytes: []const u8,
+    scratch: *std.ArrayListUnmanaged(u8),
+) Error![]const u8 {
+    var event = try decode(bytes);
+    if (event.op.hasSymbol()) {
+        switch (event.symbol) {
+            .id => |id| {
+                const rank = ranks.get(id) orelse blk: {
+                    if (ranks.count() > std.math.maxInt(u16)) return Error.ValueTooLarge;
+                    const r: u16 = @intCast(ranks.count());
+                    ranks.put(allocator, id, r) catch return Error.OutOfMemory;
+                    break :blk r;
+                };
+                event.symbol = .{ .id = rank };
+            },
+            .name => return Error.InvalidRecord,
+        }
+    }
+    scratch.clearRetainingCapacity();
+    scratch.resize(allocator, encodedLen(event)) catch return Error.OutOfMemory;
+    encodeInto(event, scratch.items);
+    return scratch.items;
+}
+
+fn digestBatch(allocator: Allocator, batch: *const Batch) Error![32]u8 {
+    var hasher = digestInit();
+    digestField(&hasher, batch.first_sequence);
+    digestField(&hasher, @intCast(batch.count()));
+    var ranks: std.AutoHashMapUnmanaged(u16, u16) = .empty;
+    defer ranks.deinit(allocator);
+    var scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer scratch.deinit(allocator);
     for (0..batch.count()) |i| {
-        const event = batch.event(i);
-        std.mem.writeInt(u64, &field, @intCast(event.len), .little);
-        hasher.update(&field);
-        hasher.update(event);
+        const canonical = try canonicalEvent(allocator, &ranks, batch.event(i), &scratch);
+        digestField(&hasher, @intCast(canonical.len));
+        hasher.update(canonical);
     }
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return out;
 }
 
-pub fn makeAnchor(trees: store.TreeSet, batch: *const Batch) Error!Anchor {
+pub fn makeAnchor(trees: store.TreeSet, allocator: Allocator, batch: *const Batch) Error!Anchor {
     var previous_digest = [_]u8{0} ** 32;
     if (try latestAnchor(trees)) |previous| previous_digest = previous.digest;
     const first = batch.first_sequence;
@@ -654,14 +703,15 @@ pub fn makeAnchor(trees: store.TreeSet, batch: *const Batch) Error!Anchor {
         .last_sequence = last,
         .event_count = count_u64,
         .previous_digest = previous_digest,
-        .digest = digestBatch(batch, previous_digest),
+        .digest = try digestBatch(allocator, batch),
     };
 }
 
 /// The greatest anchor at or before `position`. Only a boundary whose whole
-/// transaction is retained is returned: an anchor whose transaction the floor
-/// cut is kept in the tree to link the chain, but it certifies nothing a
-/// reader below the floor can use, and this returns null instead of it.
+/// transaction is retained is returned: a trim removes the anchor of a
+/// transaction the floor cut, so a partially retained transaction has no
+/// anchor to offer, and this returns null rather than a boundary the reader
+/// cannot use.
 pub fn anchorAtOrBefore(trees: store.TreeSet, position: u64) Error!?Anchor {
     const low = try floor(trees);
     if (position < low) return null;
@@ -735,8 +785,10 @@ pub fn anchorState(trees: store.TreeSet, allocator: Allocator) Error!AnchorStatu
             }
         }
         // An anchor fully above the floor certifies its whole range, so its
-        // digest must recompute from the retained events. Anchors at or below
-        // the floor are chain links only; their events may be trimmed away.
+        // digest must recompute from the retained events (canonical form, so
+        // replayed symbol-id remaps do not matter). Anchors below the floor
+        // can only remain while the feed was off; their events may be trimmed
+        // away, so they are chain links only and are not re-verified.
         if (intact and anchor.first_sequence >= low and
             !(try verifyAnchorDigest(trees, allocator, anchor)))
         {
@@ -776,26 +828,28 @@ pub fn anchorState(trees: store.TreeSet, allocator: Allocator) Error!AnchorStatu
 }
 
 /// Recompute an anchor's digest from the retained events it claims, following
-/// the same canonical encoding as `digestBatch`. False when any event in the
-/// claimed range is missing, duplicated into a gap, or altered.
+/// the same canonical encoding as `digestBatch` (symbol ids replaced by
+/// first-appearance ordinals, predecessor link not an input). False when any
+/// event in the claimed range is missing, duplicated into a gap, altered, or
+/// not a compact event.
 fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: Anchor) Error!bool {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("lattice.changefeed.anchor.v1");
-    var field: [8]u8 = undefined;
-    std.mem.writeInt(u64, &field, anchor.first_sequence, .little);
-    hasher.update(&field);
-    std.mem.writeInt(u64, &field, anchor.event_count, .little);
-    hasher.update(&field);
-    hasher.update(&anchor.previous_digest);
+    var hasher = digestInit();
+    digestField(&hasher, anchor.first_sequence);
+    digestField(&hasher, anchor.event_count);
+    var ranks: std.AutoHashMapUnmanaged(u16, u16) = .empty;
+    defer ranks.deinit(allocator);
+    var scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer scratch.deinit(allocator);
     var iter = try MergedIterator.init(allocator, trees.events, anchor.first_sequence);
     defer iter.deinit();
     var expected = anchor.first_sequence;
     while (try iter.next()) |ev| {
         if (ev.sequence > anchor.last_sequence) break;
         if (ev.sequence != expected) return false;
-        std.mem.writeInt(u64, &field, @intCast(ev.value.len), .little);
-        hasher.update(&field);
-        hasher.update(ev.value);
+        if (!ev.compact) return false;
+        const canonical = try canonicalEvent(allocator, &ranks, ev.value, &scratch);
+        digestField(&hasher, @intCast(canonical.len));
+        hasher.update(canonical);
         expected += 1;
         try iter.consume();
     }
@@ -811,23 +865,14 @@ fn hasEventFrom(trees: store.TreeSet, allocator: Allocator, from: u64, low: u64)
     return (try iter.next()) != null;
 }
 
-/// Keep the immediate predecessor below the new floor and every transaction
-/// whose whole payload survives. A transaction cut by the floor loses its
-/// anchor: its prefix can no longer be certified.
+/// Retention truncates the anchor chain at the new floor: every anchor whose
+/// transaction is not wholly retained goes, so no retained anchor links to a
+/// deleted one and each retained anchor stays verifiable from retained data
+/// alone. The first retained anchor's `previous_digest` may still name the
+/// trimmed predecessor; that link is historical and is not an input to any
+/// digest.
 fn trimAnchors(trees: store.TreeSet, allocator: Allocator, new_floor: u64) Error!void {
     if (!try anchorsEnabled(trees)) return;
-
-    var predecessor: ?[]u8 = null;
-    defer if (predecessor) |key| allocator.free(key);
-    {
-        var end_buf: [anchor_prefix.len + 8]u8 = undefined;
-        const end = anchorKey(&end_buf, new_floor);
-        var iter = trees.meta.rangeBackward(anchor_prefix, end) catch |err| return mapBTreeError(err);
-        defer iter.deinit();
-        if (iter.next() catch |err| return mapBTreeError(err)) |entry| {
-            predecessor = allocator.dupe(u8, entry.key) catch return Error.OutOfMemory;
-        }
-    }
 
     var doomed: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -841,9 +886,7 @@ fn trimAnchors(trees: store.TreeSet, allocator: Allocator, new_floor: u64) Error
         defer iter.deinit();
         while (iter.next() catch |err| return mapBTreeError(err)) |entry| {
             const anchor = try Anchor.decode(entry.value);
-            const keep_predecessor = predecessor != null and std.mem.eql(u8, entry.key, predecessor.?);
-            const keep_whole = anchor.first_sequence >= new_floor;
-            if (keep_predecessor or keep_whole) continue;
+            if (anchor.first_sequence >= new_floor) continue;
             const key = allocator.dupe(u8, entry.key) catch return Error.OutOfMemory;
             doomed.append(allocator, key) catch {
                 allocator.free(key);
@@ -1109,7 +1152,7 @@ pub const Batch = struct {
 /// sequence on, and publish its complete-transaction anchor when enrolled.
 /// `anchor_in` is the anchor already logged for this transaction; without a
 /// log the caller passes null and the same anchor is derived here.
-pub fn applyBatch(trees: store.TreeSet, batch: *const Batch, anchor_in: ?Anchor) Error!void {
+pub fn applyBatch(allocator: Allocator, trees: store.TreeSet, batch: *const Batch, anchor_in: ?Anchor) Error!void {
     if (batch.count() == 0) return;
     var key_buf: [MAX_KEY_LEN]u8 = undefined;
     for (0..batch.count()) |i| {
@@ -1122,7 +1165,7 @@ pub fn applyBatch(trees: store.TreeSet, batch: *const Batch, anchor_in: ?Anchor)
     const last = batch.first_sequence + batch.count() - 1;
     if (last > try lastSequence(trees)) try setLastSequence(trees, last);
     if (try anchorsEnabled(trees)) {
-        const anchor = if (anchor_in) |a| a else try makeAnchor(trees, batch);
+        const anchor = if (anchor_in) |a| a else try makeAnchor(trees, allocator, batch);
         if (anchor.first_sequence != batch.first_sequence or anchor.last_sequence != last) {
             return Error.InvalidRecord;
         }
@@ -1745,6 +1788,33 @@ test "changefeed events round-trip" {
         }
     }
     try std.testing.expectError(Error.InvalidRecord, decode(&[_]u8{ 0x2f, 0x01 }));
+}
+
+test "anchor digest is invariant under symbol id remapping" {
+    const allocator = std.testing.allocator;
+    var value_buf: [16]u8 = undefined;
+    const n = try wal_payload.serializePropertyValueToBuf(&value_buf, .{ .int_val = 7 });
+    var a: Batch = .{};
+    defer a.deinit(allocator);
+    var b: Batch = .{};
+    defer b.deinit(allocator);
+    a.first_sequence = 1;
+    b.first_sequence = 1;
+    // The same logical transaction under two different physical symbol ids,
+    // as a WAL replay that re-interns the names would store it.
+    try a.append(allocator, .{ .op = .node_insert, .id = 1, .commit_ms = 42 }, 42);
+    try a.append(allocator, .{ .op = .node_label_add, .id = 1, .symbol = .{ .id = 1000 } }, 42);
+    try a.append(allocator, .{ .op = .node_property_set, .id = 1, .symbol = .{ .id = 1001 }, .new_value = value_buf[0..n] }, 42);
+    try b.append(allocator, .{ .op = .node_insert, .id = 1, .commit_ms = 42 }, 42);
+    try b.append(allocator, .{ .op = .node_label_add, .id = 1, .symbol = .{ .id = 5000 } }, 42);
+    try b.append(allocator, .{ .op = .node_property_set, .id = 1, .symbol = .{ .id = 5001 }, .new_value = value_buf[0..n] }, 42);
+    const da = try digestBatch(allocator, &a);
+    const db = try digestBatch(allocator, &b);
+    try std.testing.expectEqualSlices(u8, &da, &db);
+    // Different content digests differently.
+    try b.append(allocator, .{ .op = .node_insert, .id = 2 }, 42);
+    const db2 = try digestBatch(allocator, &b);
+    try std.testing.expect(!std.mem.eql(u8, &da, &db2));
 }
 
 test "retention text forms" {

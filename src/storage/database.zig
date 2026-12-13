@@ -3407,7 +3407,7 @@ pub const Database = struct {
             overlay.stream_trims.items.len > 0)
         {
             const trees = try self.streamTreesForWrite();
-            changefeed_mod.applyBatch(trees, &overlay.changefeed, overlay.changefeed_anchor) catch |err| return mapChangefeedError(err);
+            changefeed_mod.applyBatch(self.allocator, trees, &overlay.changefeed, overlay.changefeed_anchor) catch |err| return mapChangefeedError(err);
             self.changefeed_appended_since_trim +|= overlay.changefeed.count();
             for (overlay.stream_appends.items) |append| {
                 const sequence = append.sequence orelse return DatabaseError.IoError;
@@ -6019,7 +6019,7 @@ pub const Database = struct {
         }
         const trees = try self.streamTreesForWrite();
         if (changefeed_mod.anchorsEnabled(trees) catch |err| return mapChangefeedError(err)) {
-            const anchor = changefeed_mod.makeAnchor(trees, batch) catch |err| return mapChangefeedError(err);
+            const anchor = changefeed_mod.makeAnchor(trees, self.allocator, batch) catch |err| return mapChangefeedError(err);
             overlay.changefeed_anchor = anchor;
             const payload = changefeed_mod.encodeAnchorLogRecord(self.allocator, anchor) catch |err| return mapChangefeedError(err);
             defer self.allocator.free(payload);
@@ -6091,10 +6091,14 @@ pub const Database = struct {
 
     /// Enroll durable complete-transaction anchors. This is additive to
     /// `enableChangeTransactions`: the existing transaction reader keeps its
-    /// semantics, while anchored history gains a per-transaction digest and
-    /// predecessor link. Only an empty feed, or one whose retained history is
-    /// entirely gone, may enroll; otherwise the caller must reconcile from a
-    /// trusted snapshot.
+    /// semantics, while anchored history gains a per-transaction digest and a
+    /// predecessor link. Each retained anchor's digest is self-contained — it
+    /// canonicalizes symbol ids, so a WAL replay that re-interns names under
+    /// different ids does not change it, and it does not depend on the
+    /// predecessor — so retention can truncate the chain at the floor without
+    /// breaking verification of what remains. Only an empty feed, or one
+    /// whose retained history is entirely gone, may enroll; otherwise the
+    /// caller must reconcile from a trusted snapshot.
     pub fn enableChangefeedAnchors(self: *Self) (DatabaseError || changefeed_mod.Error)!void {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (self.failed) return DatabaseError.IoError;
