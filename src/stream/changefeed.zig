@@ -592,9 +592,10 @@ pub fn anchorsEnabled(trees: store.TreeSet) Error!bool {
 }
 
 /// Enroll durable complete-transaction anchors. Only an empty feed, or one
-/// whose retained history has already been dropped entirely, can enroll: a
-/// prefix that begins in the middle of a transaction must be reconciled by a
-/// new trusted snapshot instead of being silently labeled complete.
+/// whose retained history has already been dropped entirely, can enroll —
+/// this includes a feed still fully retained from sequence 1. Any retained
+/// prefix that may begin in the middle of a transaction must be reconciled
+/// by a new trusted snapshot instead of being silently labeled complete.
 pub fn enableAnchors(trees: store.TreeSet) Error!void {
     if (try anchorsEnabled(trees)) return;
     if (try getU64(trees.meta, transaction_floor_key) == null) return Error.TrackingUnavailable;
@@ -847,13 +848,15 @@ fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: Anchor
         if (ev.sequence > anchor.last_sequence) break;
         if (ev.sequence != expected) return false;
         if (!ev.compact) return false;
-        const canonical = try canonicalEvent(allocator, &ranks, ev.value, &scratch);
+        // An event that cannot be canonicalized in the claimed range fails
+        // verification; it must not error out of the audit.
+        const canonical = canonicalEvent(allocator, &ranks, ev.value, &scratch) catch return false;
         digestField(&hasher, @intCast(canonical.len));
         hasher.update(canonical);
         expected += 1;
         try iter.consume();
     }
-    if (expected != anchor.last_sequence + 1) return false;
+    if (expected != anchor.last_sequence +| 1) return false;
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return std.mem.eql(u8, &out, &anchor.digest);
@@ -1331,10 +1334,13 @@ pub fn redoAnchorLogRecord(trees: store.TreeSet, allocator: Allocator, payload: 
         return Error.InvalidRecord;
     }
     const anchor = try Anchor.decode(payload[2..]);
+    // An anchor in the log is only meaningful when anchors are enrolled; a
+    // lost flag page must not leave an orphan anchor in the tree.
+    if (!try anchorsEnabled(trees)) return;
     const low = try floor(trees);
     if (anchor.first_sequence < low) return;
     if (try anchorAtOrBeforeRaw(trees, anchor.first_sequence - 1)) |prior| {
-        if (prior.last_sequence + 1 == anchor.first_sequence and
+        if (prior.last_sequence +| 1 == anchor.first_sequence and
             !std.mem.eql(u8, &anchor.previous_digest, &prior.digest))
         {
             return Error.AnchorMismatch;

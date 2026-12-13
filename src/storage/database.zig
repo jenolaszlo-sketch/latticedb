@@ -6098,7 +6098,9 @@ pub const Database = struct {
     /// predecessor — so retention can truncate the chain at the floor without
     /// breaking verification of what remains. Only an empty feed, or one
     /// whose retained history is entirely gone, may enroll; otherwise the
-    /// caller must reconcile from a trusted snapshot.
+    /// caller must reconcile from a trusted snapshot. Stream-level
+    /// conditions are returned as `changefeed.Error` directly (`HistoryGap`,
+    /// `TrackingUnavailable`), not mapped to `DatabaseError`.
     pub fn enableChangefeedAnchors(self: *Self) (DatabaseError || changefeed_mod.Error)!void {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (self.failed) return DatabaseError.IoError;
@@ -6113,6 +6115,9 @@ pub const Database = struct {
     /// latest anchor when null). A position inside a transaction returns the
     /// preceding complete boundary; the transaction reader's own position
     /// validation still decides whether that transaction is readable.
+    /// Returns `changefeed.Error.TrackingUnavailable` when anchors are not
+    /// enrolled; like the other anchor methods it does not map stream errors
+    /// to `DatabaseError`.
     pub fn readChangefeedAnchor(self: *Self, at_or_before: ?u64) (DatabaseError || changefeed_mod.Error)!?changefeed_mod.Anchor {
         if (self.failed) return DatabaseError.IoError;
         const trees = self.streamTrees() orelse return changefeed_mod.Error.TrackingUnavailable;
@@ -6125,6 +6130,7 @@ pub const Database = struct {
 
     /// Audit the retained anchor chain, including predecessor links and the
     /// gap between the last anchor and the current last sequence.
+    /// Stream-level conditions surface as `changefeed.Error` directly.
     pub fn changefeedAnchorStatus(self: *Self) (DatabaseError || changefeed_mod.Error)!changefeed_mod.AnchorStatus {
         if (self.failed) return DatabaseError.IoError;
         const trees = self.streamTrees() orelse return changefeed_mod.Error.TrackingUnavailable;
@@ -6133,6 +6139,8 @@ pub const Database = struct {
 
     /// Read at most one graph transaction. Its position on the current history
     /// is the last event's sequence. On any error the cursor remains with the caller.
+    /// Changefeed conditions (`HistoryGap`, `InvalidPosition`, …) are returned
+    /// as `changefeed.TransactionReadError`, not mapped to `DatabaseError`.
     pub fn readChangeTransaction(
         self: *Self,
         after: ?u64,

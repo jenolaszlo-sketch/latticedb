@@ -63,9 +63,11 @@ which each symbol is identified by the order of its first appearance in the
 transaction rather than by its physical symbol id. Symbol ids are physical:
 after a crash, replay may re-intern names under different ids. The canonical
 form therefore verifies **the same logical transaction identically before and
-after recovery**. The digest is an unkeyed consistency check — it detects
-accidental divergence and tampered metadata, but it is not a cryptographic
-authenticity guarantee against a malicious writer.
+after recovery**. The canonical form identifies a symbol by its first-appearance
+position, not by name, so the digest covers the event sequence and the
+symbol-usage pattern of the transaction. It is an unkeyed consistency check —
+it detects accidental divergence of events and tampered metadata, but it is not
+a cryptographic authenticity guarantee against a malicious writer.
 
 ## Retention
 
