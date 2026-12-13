@@ -72,6 +72,14 @@ pub const Error = error{
     OutOfMemory,
     IoError,
     ValueTooLarge,
+    /// Anchored history was not enrolled, or the store cannot certify a
+    /// complete transaction boundary for the requested position.
+    TrackingUnavailable,
+    /// The position is below the retained history or the anchor chain does
+    /// not connect the retained anchor to the requested position.
+    HistoryGap,
+    /// A stored or replayed anchor contradicts the anchor it replaces.
+    AnchorMismatch,
 };
 
 pub const Op = enum(u4) {
@@ -471,6 +479,386 @@ pub fn toRecord(allocator: Allocator, sequence: u64, event: Event, resolver: Res
 const floor_key = "\x00changefeed.floor";
 const retention_key = "\x00changefeed.retention";
 
+// When enabled, the value is the floor known to be a true transaction start.
+// Zero means that the surviving prefix is partial or cannot be certified.
+const transaction_floor_key = "\x00changefeed.transaction_floor";
+
+/// Start tracking complete batches without certifying previously trimmed history.
+pub fn enableTransactionReads(trees: store.TreeSet) Error!void {
+    if (try getU64(trees.meta, transaction_floor_key) != null) return;
+    const low = try floor(trees);
+    const fresh = low == 1 or low > try lastSequence(trees);
+    try putU64(trees.meta, transaction_floor_key, if (fresh) low else 0);
+}
+
+/// Record a floor certificate before publishing the new floor. A reader uses it
+/// only on an exact match. An old writer advancing the floor invalidates it.
+fn recordTransactionFloor(trees: store.TreeSet, low: u64, whole: bool) Error!void {
+    if (try getU64(trees.meta, transaction_floor_key) != null) {
+        try putU64(trees.meta, transaction_floor_key, if (whole) low else 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete-transaction anchors
+// ---------------------------------------------------------------------------
+
+// Opt-in marker. A database without it keeps the pre-anchor behavior and
+// never grows anchor metadata.
+const anchor_flag_key = "\x00changefeed.anchors";
+
+// One entry per retained complete transaction, keyed by its last sequence in
+// big-endian order. A backward range therefore finds the greatest boundary at
+// or before a reader's position.
+const anchor_prefix = "\x00changefeed.anchor.";
+
+pub const ANCHOR_VERSION: u8 = 1;
+/// version, first, last, count, previous digest, digest.
+pub const ANCHOR_BYTES: usize = 1 + 8 + 8 + 8 + 32 + 32;
+
+/// The durable identity of one complete committed graph transaction in the
+/// changefeed. `digest` covers the canonical ordered event payload and every
+/// field the writer had before the transaction; `previous_digest` links it to
+/// the anchor immediately before it. The digest is computed before symbol
+/// interning is remapped, and recovery restores the logged anchor verbatim,
+/// so a replay that gives symbols new ids does not change it.
+pub const Anchor = struct {
+    first_sequence: u64,
+    last_sequence: u64,
+    event_count: u64,
+    previous_digest: [32]u8,
+    digest: [32]u8,
+
+    pub fn encode(self: Anchor, out: *[ANCHOR_BYTES]u8) void {
+        out[0] = ANCHOR_VERSION;
+        std.mem.writeInt(u64, out[1..9], self.first_sequence, .little);
+        std.mem.writeInt(u64, out[9..17], self.last_sequence, .little);
+        std.mem.writeInt(u64, out[17..25], self.event_count, .little);
+        @memcpy(out[25..57], &self.previous_digest);
+        @memcpy(out[57..89], &self.digest);
+    }
+
+    pub fn decode(bytes: []const u8) Error!Anchor {
+        if (bytes.len != ANCHOR_BYTES or bytes[0] != ANCHOR_VERSION) return Error.InvalidRecord;
+        const first = std.mem.readInt(u64, bytes[1..9], .little);
+        const last = std.mem.readInt(u64, bytes[9..17], .little);
+        const count = std.mem.readInt(u64, bytes[17..25], .little);
+        if (first == 0 or last < first) return Error.InvalidRecord;
+        if (count != last - first + 1) return Error.InvalidRecord;
+        var anchor = Anchor{
+            .first_sequence = first,
+            .last_sequence = last,
+            .event_count = count,
+            .previous_digest = undefined,
+            .digest = undefined,
+        };
+        @memcpy(&anchor.previous_digest, bytes[25..57]);
+        @memcpy(&anchor.digest, bytes[57..89]);
+        return anchor;
+    }
+};
+
+fn anchorKey(buf: *[anchor_prefix.len + 8]u8, last_sequence: u64) []const u8 {
+    @memcpy(buf[0..anchor_prefix.len], anchor_prefix);
+    std.mem.writeInt(u64, buf[anchor_prefix.len..][0..8], last_sequence, .big);
+    return buf;
+}
+
+fn anchorRangeEnd(buf: *[anchor_prefix.len]u8) []const u8 {
+    @memcpy(buf, anchor_prefix);
+    buf[anchor_prefix.len - 1] += 1;
+    return buf;
+}
+
+fn anchorLookupEnd(buf: *[anchor_prefix.len + 8]u8, position: u64) []const u8 {
+    if (position == std.math.maxInt(u64)) {
+        @memcpy(buf[0..anchor_prefix.len], anchor_prefix);
+        buf[anchor_prefix.len - 1] += 1;
+        return buf[0..anchor_prefix.len];
+    }
+    return anchorKey(buf, position + 1);
+}
+
+pub fn anchorsEnabled(trees: store.TreeSet) Error!bool {
+    return (try getU64(trees.meta, anchor_flag_key)) == 1;
+}
+
+/// Enroll durable complete-transaction anchors. Only an empty feed, or one
+/// whose retained history has already been dropped entirely, can enroll: a
+/// prefix that begins in the middle of a transaction must be reconciled by a
+/// new trusted snapshot instead of being silently labeled complete.
+pub fn enableAnchors(trees: store.TreeSet) Error!void {
+    if (try anchorsEnabled(trees)) return;
+    if (try getU64(trees.meta, transaction_floor_key) == null) return Error.TrackingUnavailable;
+    const low = try floor(trees);
+    const last = try lastSequence(trees);
+    if (!(last == 0 or low > last)) return Error.HistoryGap;
+    try putU64(trees.meta, anchor_flag_key, 1);
+}
+
+fn latestAnchor(trees: store.TreeSet) Error!?Anchor {
+    var end_buf: [anchor_prefix.len]u8 = undefined;
+    const end = anchorRangeEnd(&end_buf);
+    var iter = trees.meta.rangeBackward(anchor_prefix, end) catch |err| return mapBTreeError(err);
+    defer iter.deinit();
+    const entry = (iter.next() catch |err| return mapBTreeError(err)) orelse return null;
+    const anchor = try Anchor.decode(entry.value);
+    return anchor;
+}
+
+fn insertAnchor(trees: store.TreeSet, anchor: Anchor) Error!void {
+    var key_buf: [anchor_prefix.len + 8]u8 = undefined;
+    const key = anchorKey(&key_buf, anchor.last_sequence);
+    var value: [ANCHOR_BYTES]u8 = undefined;
+    anchor.encode(&value);
+    const existing = trees.meta.get(key) catch |err| return mapBTreeError(err);
+    if (existing) |bytes| {
+        defer trees.meta.freeValue(bytes);
+        if (!std.mem.eql(u8, bytes, &value)) return Error.AnchorMismatch;
+        return;
+    }
+    trees.meta.put(key, &value) catch |err| return mapBTreeError(err);
+}
+
+fn digestBatch(batch: *const Batch, previous_digest: [32]u8) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("lattice.changefeed.anchor.v1");
+    var field: [8]u8 = undefined;
+    std.mem.writeInt(u64, &field, batch.first_sequence, .little);
+    hasher.update(&field);
+    std.mem.writeInt(u64, &field, @intCast(batch.count()), .little);
+    hasher.update(&field);
+    hasher.update(&previous_digest);
+    for (0..batch.count()) |i| {
+        const event = batch.event(i);
+        std.mem.writeInt(u64, &field, @intCast(event.len), .little);
+        hasher.update(&field);
+        hasher.update(event);
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+pub fn makeAnchor(trees: store.TreeSet, batch: *const Batch) Error!Anchor {
+    var previous_digest = [_]u8{0} ** 32;
+    if (try latestAnchor(trees)) |previous| previous_digest = previous.digest;
+    const first = batch.first_sequence;
+    const count = batch.count();
+    if (first == 0 or count == 0) return Error.InvalidRecord;
+    const count_u64: u64 = @intCast(count);
+    if (count_u64 - 1 > std.math.maxInt(u64) - first) return Error.ValueTooLarge;
+    const last = first + (count_u64 - 1);
+    return .{
+        .first_sequence = first,
+        .last_sequence = last,
+        .event_count = count_u64,
+        .previous_digest = previous_digest,
+        .digest = digestBatch(batch, previous_digest),
+    };
+}
+
+/// The greatest anchor at or before `position`. Only a boundary whose whole
+/// transaction is retained is returned: an anchor whose transaction the floor
+/// cut is kept in the tree to link the chain, but it certifies nothing a
+/// reader below the floor can use, and this returns null instead of it.
+pub fn anchorAtOrBefore(trees: store.TreeSet, position: u64) Error!?Anchor {
+    const low = try floor(trees);
+    if (position < low) return null;
+    const anchor = (try anchorAtOrBeforeRaw(trees, position)) orelse return null;
+    if (anchor.first_sequence < low) return null;
+    return anchor;
+}
+
+fn anchorAtOrBeforeRaw(trees: store.TreeSet, position: u64) Error!?Anchor {
+    var end_buf: [anchor_prefix.len + 8]u8 = undefined;
+    const end = anchorLookupEnd(&end_buf, position);
+    var iter = trees.meta.rangeBackward(anchor_prefix, end) catch |err| return mapBTreeError(err);
+    defer iter.deinit();
+    const entry = (iter.next() catch |err| return mapBTreeError(err)) orelse return null;
+    const anchor = try Anchor.decode(entry.value);
+    return anchor;
+}
+
+pub const AnchorStatus = struct {
+    enabled: bool,
+    latest: ?Anchor,
+    intact: bool,
+    reason: ?[]const u8,
+};
+
+/// Audit the retained anchor chain. This walks the retained anchors, so treat
+/// it as a diagnostic rather than a per-read operation.
+pub fn anchorState(trees: store.TreeSet, allocator: Allocator) Error!AnchorStatus {
+    if (!try anchorsEnabled(trees)) {
+        return .{ .enabled = false, .latest = null, .intact = false, .reason = "not enrolled" };
+    }
+    const low = try floor(trees);
+    const last = try lastSequence(trees);
+    var end_buf: [anchor_prefix.len]u8 = undefined;
+    const end = anchorRangeEnd(&end_buf);
+    var iter = trees.meta.range(anchor_prefix, end) catch |err| return mapBTreeError(err);
+    defer iter.deinit();
+
+    var previous: ?Anchor = null;
+    var latest: ?Anchor = null;
+    var covered = false;
+    var intact = true;
+    var reason: ?[]const u8 = null;
+    while (iter.next() catch |err| return mapBTreeError(err)) |entry| {
+        const anchor = Anchor.decode(entry.value) catch {
+            intact = false;
+            reason = "invalid anchor";
+            continue;
+        };
+        if (previous) |prior| {
+            if (!std.mem.eql(u8, &anchor.previous_digest, &prior.digest)) {
+                intact = false;
+                reason = "digest link";
+            }
+            if (anchor.first_sequence <= prior.last_sequence) {
+                intact = false;
+                reason = "overlapping boundaries";
+            } else if (anchor.first_sequence != prior.last_sequence + 1 and
+                !(prior.last_sequence < low and anchor.first_sequence >= low))
+            {
+                intact = false;
+                reason = "sequence gap";
+            }
+        } else if (anchor.first_sequence == 1) {
+            // The chain starts at the zero digest: an anchor that claims to be
+            // the first transaction but links somewhere else is not genesis.
+            const genesis = [_]u8{0} ** 32;
+            if (!std.mem.eql(u8, &anchor.previous_digest, &genesis)) {
+                intact = false;
+                reason = "digest link";
+            }
+        }
+        // An anchor fully above the floor certifies its whole range, so its
+        // digest must recompute from the retained events. Anchors at or below
+        // the floor are chain links only; their events may be trimmed away.
+        if (intact and anchor.first_sequence >= low and
+            !(try verifyAnchorDigest(trees, allocator, anchor)))
+        {
+            intact = false;
+            reason = "digest mismatch";
+        }
+        previous = anchor;
+        latest = anchor;
+        if (anchor.first_sequence == low) covered = true;
+    }
+
+    if (intact) {
+        if (latest) |tip| {
+            // Every retained transaction must begin at an anchor. A trim that
+            // cut a transaction leaves a predecessor below the floor, so the
+            // chain links, but the retained tail of that transaction is not
+            // certified and no gap between two anchors would show it.
+            if (!covered and try hasEventFrom(trees, allocator, low, low)) {
+                intact = false;
+                reason = "unanchored prefix";
+            } else if (tip.last_sequence > last) {
+                // The tip certifies sequences past the last retained event.
+                intact = false;
+                reason = "anchor beyond last event";
+            } else if (tip.last_sequence != last and
+                try hasEventFrom(trees, allocator, tip.last_sequence +| 1, low))
+            {
+                intact = false;
+                reason = "events after the last anchor";
+            }
+        } else if (try hasEventFrom(trees, allocator, low, low)) {
+            intact = false;
+            reason = "no anchor";
+        }
+    }
+    return .{ .enabled = true, .latest = latest, .intact = intact, .reason = reason };
+}
+
+/// Recompute an anchor's digest from the retained events it claims, following
+/// the same canonical encoding as `digestBatch`. False when any event in the
+/// claimed range is missing, duplicated into a gap, or altered.
+fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: Anchor) Error!bool {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("lattice.changefeed.anchor.v1");
+    var field: [8]u8 = undefined;
+    std.mem.writeInt(u64, &field, anchor.first_sequence, .little);
+    hasher.update(&field);
+    std.mem.writeInt(u64, &field, anchor.event_count, .little);
+    hasher.update(&field);
+    hasher.update(&anchor.previous_digest);
+    var iter = try MergedIterator.init(allocator, trees.events, anchor.first_sequence);
+    defer iter.deinit();
+    var expected = anchor.first_sequence;
+    while (try iter.next()) |ev| {
+        if (ev.sequence > anchor.last_sequence) break;
+        if (ev.sequence != expected) return false;
+        std.mem.writeInt(u64, &field, @intCast(ev.value.len), .little);
+        hasher.update(&field);
+        hasher.update(ev.value);
+        expected += 1;
+        try iter.consume();
+    }
+    if (expected != anchor.last_sequence + 1) return false;
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return std.mem.eql(u8, &out, &anchor.digest);
+}
+
+fn hasEventFrom(trees: store.TreeSet, allocator: Allocator, from: u64, low: u64) Error!bool {
+    var iter = try MergedIterator.init(allocator, trees.events, @max(from, low));
+    defer iter.deinit();
+    return (try iter.next()) != null;
+}
+
+/// Keep the immediate predecessor below the new floor and every transaction
+/// whose whole payload survives. A transaction cut by the floor loses its
+/// anchor: its prefix can no longer be certified.
+fn trimAnchors(trees: store.TreeSet, allocator: Allocator, new_floor: u64) Error!void {
+    if (!try anchorsEnabled(trees)) return;
+
+    var predecessor: ?[]u8 = null;
+    defer if (predecessor) |key| allocator.free(key);
+    {
+        var end_buf: [anchor_prefix.len + 8]u8 = undefined;
+        const end = anchorKey(&end_buf, new_floor);
+        var iter = trees.meta.rangeBackward(anchor_prefix, end) catch |err| return mapBTreeError(err);
+        defer iter.deinit();
+        if (iter.next() catch |err| return mapBTreeError(err)) |entry| {
+            predecessor = allocator.dupe(u8, entry.key) catch return Error.OutOfMemory;
+        }
+    }
+
+    var doomed: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (doomed.items) |key| allocator.free(key);
+        doomed.deinit(allocator);
+    }
+    {
+        var end_buf: [anchor_prefix.len]u8 = undefined;
+        const end = anchorRangeEnd(&end_buf);
+        var iter = trees.meta.range(anchor_prefix, end) catch |err| return mapBTreeError(err);
+        defer iter.deinit();
+        while (iter.next() catch |err| return mapBTreeError(err)) |entry| {
+            const anchor = try Anchor.decode(entry.value);
+            const keep_predecessor = predecessor != null and std.mem.eql(u8, entry.key, predecessor.?);
+            const keep_whole = anchor.first_sequence >= new_floor;
+            if (keep_predecessor or keep_whole) continue;
+            const key = allocator.dupe(u8, entry.key) catch return Error.OutOfMemory;
+            doomed.append(allocator, key) catch {
+                allocator.free(key);
+                return Error.OutOfMemory;
+            };
+        }
+    }
+    for (doomed.items) |key| {
+        trees.meta.delete(key) catch |err| switch (err) {
+            BTreeError.KeyNotFound => {},
+            else => return mapBTreeError(err),
+        };
+    }
+}
+
 fn mapBTreeError(err: BTreeError) Error {
     return switch (err) {
         BTreeError.OutOfMemory => Error.OutOfMemory,
@@ -660,6 +1048,7 @@ pub fn storeRetention(trees: store.TreeSet, old: Retention, new: Retention) Erro
         const last = try lastSequence(trees);
         if (last == std.math.maxInt(u64) - 1) return Error.ValueTooLarge;
         try setLastSequence(trees, last + 1);
+        try recordTransactionFloor(trees, last + 2, true);
         try setFloor(trees, last + 2);
     }
 }
@@ -716,9 +1105,11 @@ pub const Batch = struct {
     }
 };
 
-/// Put a batch whose sequences are assigned into the tree and move the last
-/// sequence on.
-pub fn applyBatch(trees: store.TreeSet, batch: *const Batch) Error!void {
+/// Put a batch whose sequences are assigned into the tree, move the last
+/// sequence on, and publish its complete-transaction anchor when enrolled.
+/// `anchor_in` is the anchor already logged for this transaction; without a
+/// log the caller passes null and the same anchor is derived here.
+pub fn applyBatch(trees: store.TreeSet, batch: *const Batch, anchor_in: ?Anchor) Error!void {
     if (batch.count() == 0) return;
     var key_buf: [MAX_KEY_LEN]u8 = undefined;
     for (0..batch.count()) |i| {
@@ -730,6 +1121,13 @@ pub fn applyBatch(trees: store.TreeSet, batch: *const Batch) Error!void {
     }
     const last = batch.first_sequence + batch.count() - 1;
     if (last > try lastSequence(trees)) try setLastSequence(trees, last);
+    if (try anchorsEnabled(trees)) {
+        const anchor = if (anchor_in) |a| a else try makeAnchor(trees, batch);
+        if (anchor.first_sequence != batch.first_sequence or anchor.last_sequence != last) {
+            return Error.InvalidRecord;
+        }
+        try insertAnchor(trees, anchor);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +1260,44 @@ pub fn redoLogRecord(
     if (pos != payload.len) return Error.InvalidRecord;
     const last = first + count - 1;
     if (last > try lastSequence(trees)) try setLastSequence(trees, last);
+}
+
+/// Version of the logged anchor (`PayloadType.changefeed_anchor`).
+pub const ANCHOR_LOG_VERSION: u8 = 1;
+
+/// The transaction's anchor travels in the same commit as its events, after
+/// them. It is restored verbatim by replay: symbol interning may give the
+/// replayed events different ids, but the commitment the writer published
+/// does not change.
+pub fn encodeAnchorLogRecord(allocator: Allocator, anchor: Anchor) Error![]u8 {
+    const out = allocator.alloc(u8, 2 + ANCHOR_BYTES) catch return Error.OutOfMemory;
+    out[0] = @intFromEnum(wal_payload.PayloadType.changefeed_anchor);
+    out[1] = ANCHOR_LOG_VERSION;
+    var body: [ANCHOR_BYTES]u8 = undefined;
+    anchor.encode(&body);
+    @memcpy(out[2..], &body);
+    return out;
+}
+
+pub fn redoAnchorLogRecord(trees: store.TreeSet, allocator: Allocator, payload: []const u8) Error!void {
+    _ = allocator;
+    if (payload.len != 2 + ANCHOR_BYTES or
+        payload[0] != @intFromEnum(wal_payload.PayloadType.changefeed_anchor) or
+        payload[1] != ANCHOR_LOG_VERSION)
+    {
+        return Error.InvalidRecord;
+    }
+    const anchor = try Anchor.decode(payload[2..]);
+    const low = try floor(trees);
+    if (anchor.first_sequence < low) return;
+    if (try anchorAtOrBeforeRaw(trees, anchor.first_sequence - 1)) |prior| {
+        if (prior.last_sequence + 1 == anchor.first_sequence and
+            !std.mem.eql(u8, &anchor.previous_digest, &prior.digest))
+        {
+            return Error.AnchorMismatch;
+        }
+    }
+    try insertAnchor(trees, anchor);
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,6 +1466,60 @@ pub fn oldestSequence(trees: store.TreeSet, allocator: Allocator) Error!?u64 {
     return item.sequence;
 }
 
+pub const TransactionReadError = Error || error{
+    TrackingUnavailable,
+    HistoryGap,
+    InvalidPosition,
+    BatchTooLarge,
+};
+
+/// Return one complete compact transaction. Null starts at the retention floor;
+/// zero explicitly resumes from origin. Hold the database read guard throughout.
+pub fn readTransaction(
+    trees: store.TreeSet,
+    allocator: Allocator,
+    after: ?u64,
+    max_events: usize,
+    resolver: Resolver,
+) TransactionReadError!?store.Batch {
+    if (max_events == 0) return error.InvalidPosition;
+    const certified_floor = (try getU64(trees.meta, transaction_floor_key)) orelse
+        return error.TrackingUnavailable;
+    const low = try floor(trees);
+    const last = try lastSequence(trees);
+    const start = if (after) |position| blk: {
+        if (position > last) return error.InvalidPosition;
+        if (position == last) return null;
+        break :blk position + 1;
+    } else low;
+    if (start > last) return null;
+    if (start < low or (start == low and certified_floor != low)) return error.HistoryGap;
+
+    var iter = try MergedIterator.init(allocator, trees.events, start);
+    defer iter.deinit();
+    var records: std.ArrayListUnmanaged(store.Record) = .empty;
+    errdefer {
+        for (records.items) |*record| record.deinit(allocator);
+        records.deinit(allocator);
+    }
+    var expected = start;
+    while (true) {
+        const item = (try iter.next()) orelse return Error.InvalidRecord;
+        if (item.sequence != expected) return Error.InvalidRecord;
+        if (!item.compact) return error.TrackingUnavailable;
+        const event = try decode(item.value);
+        if (event.commit_ms != null and records.items.len > 0) break;
+        if (event.commit_ms == null and records.items.len == 0) return error.InvalidPosition;
+        if (records.items.len == max_events) return error.BatchTooLarge;
+        try records.ensureUnusedCapacity(allocator, 1);
+        records.appendAssumeCapacity(try toRecord(allocator, item.sequence, event, resolver));
+        if (expected == last) break;
+        expected += 1;
+        try iter.consume();
+    }
+    return .{ .allocator = allocator, .records = try records.toOwnedSlice(allocator) };
+}
+
 /// Events held and the bytes their keys and values take.
 pub const Size = struct {
     events: u64 = 0,
@@ -1124,7 +1614,17 @@ pub fn trimBelow(trees: store.TreeSet, allocator: Allocator, target_in: u64, max
     }
 
     // The floor first: replay must not bring back what is dropped below.
-    if (new_floor > current_floor) try setFloor(trees, new_floor);
+    if (new_floor > current_floor) {
+        // Above the previous floor, a dated compact event is an original start.
+        // Inspect before the timestamp is moved onto the first surviving event.
+        const starts_transaction = if (first_kept) |kept|
+            kept.sequence == new_floor and kept.header
+        else
+            new_floor == next_sequence;
+        try recordTransactionFloor(trees, new_floor, starts_transaction);
+        try setFloor(trees, new_floor);
+        try trimAnchors(trees, allocator, new_floor);
+    }
     if (result.removed == 0) return result;
 
     var key_buf: [MAX_KEY_LEN]u8 = undefined;
