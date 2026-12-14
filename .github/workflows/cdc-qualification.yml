@@ -29,7 +29,6 @@ concurrency:
 
 env:
   ZIG_VERSION: "0.16.0"
-  EVIDENCE: "${{ runner.temp }}/evidence"
 
 jobs:
   # ========================================================================
@@ -52,7 +51,7 @@ jobs:
       - name: Record the checked-out identity and toolchain
         shell: bash
         run: |
-          mkdir -p "$EVIDENCE"
+          mkdir -p $RUNNER_TEMP/evidence
           {
             echo "os=$RUNNER_OS"
             echo "arch=$RUNNER_ARCH"
@@ -61,8 +60,8 @@ jobs:
             echo "commit=$(git rev-parse HEAD)"
             echo "tree=$(git rev-parse HEAD^{tree})"
             echo "branch=$(git rev-parse --abbrev-ref HEAD)"
-          } | tee "$EVIDENCE/identity.txt"
-          uname -a | tee "$EVIDENCE/uname.txt" || true
+          } | tee "$RUNNER_TEMP/evidence/identity.txt"
+          uname -a | tee "$RUNNER_TEMP/evidence/uname.txt" || true
 
       - name: Install Zig 0.16.0
         uses: mlugg/setup-zig@v2
@@ -71,7 +70,7 @@ jobs:
 
       - name: Record the Zig version in use
         shell: bash
-        run: zig version | tee "$EVIDENCE/zig-version.txt"
+        run: zig version | tee "$RUNNER_TEMP/evidence/zig-version.txt"
 
       # The Zig tests name their scratch files "/tmp/...", which Windows reads
       # as \tmp on whichever drive the checkout landed on.
@@ -84,11 +83,11 @@ jobs:
         shell: bash
         continue-on-error: true
         run: |
-          if zig fmt --check . > "$EVIDENCE/fmt.log" 2>&1; then
-            echo "fmt=PASS" >> "$EVIDENCE/results.txt"
+          if zig fmt --check . > "$RUNNER_TEMP/evidence/fmt.log" 2>&1; then
+            echo "fmt=PASS" >> "$RUNNER_TEMP/evidence/results.txt"
           else
-            echo "fmt=FAIL" >> "$EVIDENCE/results.txt"
-            cat "$EVIDENCE/fmt.log"
+            echo "fmt=FAIL" >> "$RUNNER_TEMP/evidence/results.txt"
+            cat "$RUNNER_TEMP/evidence/fmt.log"
           fi
 
       # The honest compile step. Its exit status is recorded, not assumed, and
@@ -99,13 +98,13 @@ jobs:
         run: |
           set +e
           if [ "$RUNNER_OS" = "Windows" ]; then
-            zig build -Dtarget=x86_64-windows-gnu > "$EVIDENCE/compile.log" 2>&1
+            zig build -Dtarget=x86_64-windows-gnu > "$RUNNER_TEMP/evidence/compile.log" 2>&1
           else
-            zig build > "$EVIDENCE/compile.log" 2>&1
+            zig build > "$RUNNER_TEMP/evidence/compile.log" 2>&1
           fi
           status=$?
-          echo "compile=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
-          cat "$EVIDENCE/compile.log"
+          echo "compile=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/compile.log"
           exit 0
 
       - name: Compile the shared library
@@ -121,13 +120,13 @@ jobs:
             *) target="" ;;
           esac
           if [ -z "$target" ]; then
-            echo "shared=SKIP($RUNNER_OS-$RUNNER_ARCH)" >> "$EVIDENCE/results.txt"
+            echo "shared=SKIP($RUNNER_OS-$RUNNER_ARCH)" >> "$RUNNER_TEMP/evidence/results.txt"
             exit 0
           fi
-          zig build shared -Dtarget="$target" -Doptimize=ReleaseSafe > "$EVIDENCE/shared.log" 2>&1
+          zig build shared -Dtarget="$target" -Doptimize=ReleaseSafe > "$RUNNER_TEMP/evidence/shared.log" 2>&1
           status=$?
-          echo "shared=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
-          cat "$EVIDENCE/shared.log"
+          echo "shared=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/shared.log"
           exit 0
 
       # Put the DLL beside the import library: everything that consumes this
@@ -147,13 +146,13 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             # Several test binaries start at once; on Windows Zig 0.16 starts
             # each with inheritable pipes and a sibling can hold the output.
-            zig build test -Dtarget=x86_64-windows-gnu --test-timeout 10m > "$EVIDENCE/unit.log" 2>&1
+            zig build test -Dtarget=x86_64-windows-gnu --test-timeout 10m > "$RUNNER_TEMP/evidence/unit.log" 2>&1
           else
-            zig build test > "$EVIDENCE/unit.log" 2>&1
+            zig build test > "$RUNNER_TEMP/evidence/unit.log" 2>&1
           fi
           status=$?
-          echo "unit=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
-          cat "$EVIDENCE/unit.log"
+          echo "unit=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/unit.log"
           exit 0
 
       - name: Integration tests
@@ -163,13 +162,13 @@ jobs:
         run: |
           set +e
           if [ "$RUNNER_OS" = "Windows" ]; then
-            zig build integration-test -Dtarget=x86_64-windows-gnu > "$EVIDENCE/integration.log" 2>&1
+            zig build integration-test -Dtarget=x86_64-windows-gnu > "$RUNNER_TEMP/evidence/integration.log" 2>&1
           else
-            zig build integration-test > "$EVIDENCE/integration.log" 2>&1
+            zig build integration-test > "$RUNNER_TEMP/evidence/integration.log" 2>&1
           fi
           status=$?
-          echo "integration=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
-          cat "$EVIDENCE/integration.log"
+          echo "integration=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/integration.log"
           exit 0
 
       - name: Crash-recovery tests
@@ -179,13 +178,13 @@ jobs:
         run: |
           set +e
           if [ "$RUNNER_OS" = "Windows" ]; then
-            zig build crash-test -Dtarget=x86_64-windows-gnu > "$EVIDENCE/crash.log" 2>&1
+            zig build crash-test -Dtarget=x86_64-windows-gnu > "$RUNNER_TEMP/evidence/crash.log" 2>&1
           else
-            zig build crash-test > "$EVIDENCE/crash.log" 2>&1
+            zig build crash-test > "$RUNNER_TEMP/evidence/crash.log" 2>&1
           fi
           status=$?
-          echo "crash=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
-          cat "$EVIDENCE/crash.log"
+          echo "crash=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/crash.log"
           exit 0
 
       - name: Deterministic fuzz corpus
@@ -195,28 +194,28 @@ jobs:
         run: |
           set +e
           if [ "$RUNNER_OS" = "Windows" ]; then
-            zig build fuzz -Dtarget=x86_64-windows-gnu > "$EVIDENCE/fuzz.log" 2>&1
+            zig build fuzz -Dtarget=x86_64-windows-gnu > "$RUNNER_TEMP/evidence/fuzz.log" 2>&1
           else
-            zig build fuzz > "$EVIDENCE/fuzz.log" 2>&1
+            zig build fuzz > "$RUNNER_TEMP/evidence/fuzz.log" 2>&1
           fi
           status=$?
-          echo "fuzz=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
-          cat "$EVIDENCE/fuzz.log"
+          echo "fuzz=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/fuzz.log"
           exit 0
 
       - name: Collect evidence
         if: ${{ always() }}
         shell: bash
         run: |
-          mkdir -p "$EVIDENCE"
+          mkdir -p $RUNNER_TEMP/evidence
           # The compiler and cache paths the whole run depended on.
           {
             echo "# SHA256 of retained evidence"
-            find "$EVIDENCE" -type f -name '*.log' -o -type f -name '*.txt' | sort | xargs sha256sum 2>/dev/null || true
-          } | tee "$EVIDENCE/SHA256SUMS.txt" || true
+            find $RUNNER_TEMP/evidence -type f -name '*.log' -o -type f -name '*.txt' | sort | xargs sha256sum 2>/dev/null || true
+          } | tee "$RUNNER_TEMP/evidence/SHA256SUMS.txt" || true
           if [ -d zig-out ]; then
             find zig-out -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' -o -name '*.a' -o -name '*.lib' \) \
-              | sort | xargs sha256sum 2>/dev/null | tee "$EVIDENCE/native-artifacts-SHA256SUMS.txt" || true
+              | sort | xargs sha256sum 2>/dev/null | tee "$RUNNER_TEMP/evidence/native-artifacts-SHA256SUMS.txt" || true
           fi
 
       - name: Upload evidence
@@ -224,7 +223,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cdc-evidence-native-${{ matrix.os }}
-          path: ${{ env.EVIDENCE }}
+          path: "${{ runner.temp }}/evidence"
           if-no-files-found: warn
           retention-days: 30
 
@@ -286,7 +285,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cdc-evidence-cabi
-          path: ${{ runner.temp }}/evidence
+          path: "${{ runner.temp }}/evidence"
           if-no-files-found: warn
           retention-days: 30
 
@@ -441,6 +440,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cdc-evidence-bindings-${{ matrix.label }}
-          path: ${{ runner.temp }}/evidence
+          path: "${{ runner.temp }}/evidence"
           if-no-files-found: warn
           retention-days: 30
