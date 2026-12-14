@@ -1,0 +1,21 @@
+﻿name: Probe A concurrency env
+on:
+  push:
+    branches: [cdc/v1-native-bridge-s01]
+permissions:
+  contents: read
+concurrency:
+  group: probe-a-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  EVIDENCE: "${{ runner.temp }}/evidence"
+jobs:
+  a:
+    name: Probe A ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - run: mkdir -p "$EVIDENCE"; echo hi > "$EVIDENCE/f.txt"; ls "$EVIDENCE"

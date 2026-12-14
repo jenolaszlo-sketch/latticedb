@@ -1,0 +1,20 @@
+﻿name: Probe C include matrix
+on:
+  push:
+    branches: [cdc/v1-native-bridge-s01]
+permissions:
+  contents: read
+jobs:
+  c:
+    name: Probe C ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: One
+            suite: python-3.11
+    steps:
+      - run: echo "${{ matrix.label }}"
+      - run: test "${{ matrix.suite }}" = python-3.11 && echo ok
