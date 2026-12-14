@@ -1212,6 +1212,198 @@ func (db *DB) ChangefeedTrim() (uint64, error) {
 	return uint64(removed), nil
 }
 
+// CdcResultCode is the versioned CDC bridge's result-code domain, separate
+// from ErrorCode: a CDC call reports what it learned about the change feed,
+// not a file error.
+type CdcResultCode int
+
+const (
+	CdcResultOK           CdcResultCode = 0
+	CdcResultEmpty        CdcResultCode = 1
+	CdcResultNone         CdcResultCode = 2
+	CdcResultArgument     CdcResultCode = -1
+	CdcResultUnsupported  CdcResultCode = -2
+	CdcResultDisabled     CdcResultCode = -3
+	CdcResultUnenrolled   CdcResultCode = -4
+	CdcResultGap          CdcResultCode = -5
+	CdcResultPosition     CdcResultCode = -6
+	CdcResultSize         CdcResultCode = -7
+	CdcResultMissingAnchor CdcResultCode = -8
+	CdcResultMismatch     CdcResultCode = -9
+	CdcResultHistory      CdcResultCode = -10
+	CdcResultCorrupt      CdcResultCode = -11
+	CdcResultBusy         CdcResultCode = -12
+	CdcResultReadOnly     CdcResultCode = -13
+	CdcResultIO           CdcResultCode = -14
+	CdcResultMemory       CdcResultCode = -15
+	CdcResultProtocol     CdcResultCode = -16
+)
+
+// CdcResultError carries a CdcResultCode, the way Error carries an ErrorCode.
+type CdcResultError struct {
+	Code    CdcResultCode
+	Message string
+}
+
+func (e *CdcResultError) Error() string {
+	return e.Message
+}
+
+// cdcResultNames names each result code the bridge can report.
+var cdcResultNames = map[CdcResultCode]string{
+	CdcResultOK:           "OK",
+	CdcResultEmpty:        "EMPTY",
+	CdcResultNone:         "NONE",
+	CdcResultArgument:     "ARGUMENT",
+	CdcResultUnsupported:  "UNSUPPORTED",
+	CdcResultDisabled:     "DISABLED",
+	CdcResultUnenrolled:   "UNENROLLED",
+	CdcResultGap:          "GAP",
+	CdcResultPosition:     "POSITION",
+	CdcResultSize:         "SIZE",
+	CdcResultMissingAnchor: "MISSING_ANCHOR",
+	CdcResultMismatch:     "MISMATCH",
+	CdcResultHistory:      "HISTORY",
+	CdcResultCorrupt:      "CORRUPT",
+	CdcResultBusy:         "BUSY",
+	CdcResultReadOnly:     "READ_ONLY",
+	CdcResultIO:           "IO",
+	CdcResultMemory:       "MEMORY",
+	CdcResultProtocol:     "PROTOCOL",
+}
+
+// cdcResultFromCode reports a CDC result. OK, EMPTY and NONE are ordinary
+// outcomes of a read and an anchor lookup rather than failures, so they return
+// nil; every other code is its own *CdcResultError, and no two codes share one.
+func cdcResultFromCode(code CdcResultCode) error {
+	switch code {
+	case CdcResultOK, CdcResultEmpty, CdcResultNone:
+		return nil
+	}
+	name, known := cdcResultNames[code]
+	if !known {
+		name = fmt.Sprintf("UNKNOWN(%d)", code)
+	}
+	return &CdcResultError{Code: code, Message: "cdc bridge reported " + name}
+}
+
+// cdcBuffer allocates a zeroed byte buffer for a CDC call to write into. The
+// caller owns it, exactly as the C ABI names its size.
+func cdcBuffer(size uint64) []byte {
+	return make([]byte, size)
+}
+
+// cdcBytes is the *C.uint8_t a C call writes a fixed-size record into.
+func cdcBytes(buf []byte) *C.uint8_t {
+	if len(buf) == 0 {
+		return nil
+	}
+	return (*C.uint8_t)(unsafe.Pointer(&buf[0]))
+}
+
+// cdcCopy copies a fixed-size record the caller passes in into C memory, to be
+// released with C.free. An empty slice copies nothing.
+func cdcCopy(b []byte) unsafe.Pointer {
+	if len(b) == 0 {
+		return nil
+	}
+	return C.CBytes(b)
+}
+
+// CdcInfo returns the bridge's capability bits and the SHA-256 of the archived
+// build-input manifest this library was built from, as 32 raw bytes. Probe it
+// before any other CDC call: a library without the extension reports fewer
+// than all seven bits (0x7f) and must not be used at all.
+func (db *DB) CdcInfo() (uint64, []byte, error) {
+	var bits C.uint64_t
+	buildID := cdcBuffer(32)
+	code := CdcResultCode(C.lattice_cdc_info_v1(&bits, cdcBytes(buildID)))
+	if err := cdcResultFromCode(code); err != nil {
+		return 0, nil, err
+	}
+	return uint64(bits), buildID, nil
+}
+
+// CdcEnroll assigns this database its durable 16-byte history identity and
+// enables boundary tracking and anchors. The same completed identity is
+// idempotent; a foreign one is refused rather than replaced.
+func (db *DB) CdcEnroll(history []byte) error {
+	historyPtr := cdcCopy(history)
+	defer C.free(historyPtr)
+	return cdcResultFromCode(CdcResultCode(C.lattice_cdc_enroll_v1(db.ptr, (*C.uint8_t)(historyPtr))))
+}
+
+// CdcStatus copies the bridge's 56-byte view of this history into a buffer the
+// caller owns. A database that is off or unenrolled is described, not failed.
+func (db *DB) CdcStatus() (CdcResultCode, []byte, error) {
+	status := cdcBuffer(56)
+	code := CdcResultCode(C.lattice_cdc_status_v1(db.ptr, cdcBytes(status)))
+	if err := cdcResultFromCode(code); err != nil {
+		return code, nil, err
+	}
+	return code, status, nil
+}
+
+// CdcAnchor copies the greatest retained anchor at or before atOrBefore
+// (math.MaxUint64 for the latest) into a caller-owned 89-byte record. The
+// returned code is CdcResultNone when there is none; anything else is an error.
+func (db *DB) CdcAnchor(atOrBefore uint64) (CdcResultCode, []byte, error) {
+	anchor := cdcBuffer(89)
+	code := CdcResultCode(C.lattice_cdc_anchor_v1(db.ptr, C.uint64_t(atOrBefore), cdcBytes(anchor)))
+	if err := cdcResultFromCode(code); err != nil {
+		return code, nil, err
+	}
+	return code, anchor, nil
+}
+
+// CdcAudit audits the retained anchor chain: coverage, predecessor links, event
+// recomputation, genesis, and any unanchored prefix. Diagnostic and
+// O(retained history): never call it per poll.
+func (db *DB) CdcAudit() error {
+	return cdcResultFromCode(CdcResultCode(C.lattice_cdc_audit_v1(db.ptr)))
+}
+
+// CdcVerify checks a 106-byte token against this history and reads nothing. A
+// boundary that verifies but has no transaction after it reports EMPTY.
+func (db *DB) CdcVerify(token []byte) error {
+	tokenPtr := cdcCopy(token)
+	defer C.free(tokenPtr)
+	return cdcResultFromCode(CdcResultCode(C.lattice_cdc_verify_v1(db.ptr, (*C.uint8_t)(tokenPtr))))
+}
+
+// CdcRead reads one complete committed transaction after the verified boundary
+// into dst, which the caller owns, and reports the exact bytes written. The
+// returned code is CdcResultEmpty at a validated tail; anything else is an
+// error, and on any error nothing is written.
+func (db *DB) CdcRead(token []byte, maxEvents, capacity uint64, dst []byte) (CdcResultCode, uint64, error) {
+	tokenPtr := cdcCopy(token)
+	defer C.free(tokenPtr)
+	var used C.uint64_t
+	code := CdcResultCode(C.lattice_cdc_read_v1(
+		db.ptr,
+		(*C.uint8_t)(tokenPtr),
+		C.uint64_t(maxEvents),
+		cdcBytes(dst),
+		C.uint64_t(capacity),
+		&used,
+	))
+	if err := cdcResultFromCode(code); err != nil {
+		return code, 0, err
+	}
+	return code, uint64(used), nil
+}
+
+// CdcTrim applies the retention policy in full now and reports how many events
+// went. Same storage behavior as ChangefeedTrim.
+func (db *DB) CdcTrim() (uint64, error) {
+	var removed C.uint64_t
+	code := CdcResultCode(C.lattice_cdc_trim_v1(db.ptr, &removed))
+	if err := cdcResultFromCode(code); err != nil {
+		return 0, err
+	}
+	return uint64(removed), nil
+}
+
 func (db *DB) GetStreamOffset(stream, consumer string) (uint64, bool, error) {
 	var streamPtr unsafe.Pointer
 	if len(stream) > 0 {
