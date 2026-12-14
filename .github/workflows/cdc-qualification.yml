@@ -1,0 +1,452 @@
+name: CDC candidate qualification
+
+# Candidate-scoped qualification for the S01 native CDC bridge. This workflow
+# is deliberately separate from ci.yml: it is restricted to the candidate
+# branch by a push trigger, so it runs on the candidate without any change to
+# the protected default branch, and it records every check as an explicit
+# result rather than relying on step exit status alone.
+#
+# Evidence rule: a passing workflow run, valid YAML or a registered workflow
+# is not evidence that compilation occurred. Every job below writes its own
+# result file, and those files are uploaded as artifacts so a run can be
+# judged from the artifacts rather than from the badge.
+
+on:
+  push:
+    branches:
+      - cdc/v1-native-bridge-s01
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Candidate commit to qualify (empty for the branch head)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cdc-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZIG_VERSION: "0.16.0"
+  EVIDENCE: "${{ runner.temp }}/evidence"
+
+jobs:
+  # ========================================================================
+  # Native: compile and run the whole Zig dependency graph
+  # ========================================================================
+  native:
+    name: Native ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.ref }}
+
+      - name: Record the checked-out identity and toolchain
+        shell: bash
+        run: |
+          mkdir -p "$EVIDENCE"
+          {
+            echo "os=$RUNNER_OS"
+            echo "arch=$RUNNER_ARCH"
+            echo "ref=$GITHUB_REF"
+            echo "sha=$GITHUB_SHA"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse HEAD^{tree})"
+            echo "branch=$(git rev-parse --abbrev-ref HEAD)"
+          } | tee "$EVIDENCE/identity.txt"
+          uname -a | tee "$EVIDENCE/uname.txt" || true
+
+      - name: Install Zig 0.16.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Record the Zig version in use
+        shell: bash
+        run: zig version | tee "$EVIDENCE/zig-version.txt"
+
+      # The Zig tests name their scratch files "/tmp/...", which Windows reads
+      # as \tmp on whichever drive the checkout landed on.
+      - name: Create the scratch directory (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path "$((Get-Location).Drive.Root)tmp" | Out-Null
+
+      - name: Formatting check
+        shell: bash
+        continue-on-error: true
+        run: |
+          if zig fmt --check . > "$EVIDENCE/fmt.log" 2>&1; then
+            echo "fmt=PASS" >> "$EVIDENCE/results.txt"
+          else
+            echo "fmt=FAIL" >> "$EVIDENCE/results.txt"
+            cat "$EVIDENCE/fmt.log"
+          fi
+
+      # The honest compile step. Its exit status is recorded, not assumed, and
+      # its full output is retained either way.
+      - name: Compile the library
+        shell: bash
+        continue-on-error: true
+        run: |
+          set +e
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            zig build -Dtarget=x86_64-windows-gnu > "$EVIDENCE/compile.log" 2>&1
+          else
+            zig build > "$EVIDENCE/compile.log" 2>&1
+          fi
+          status=$?
+          echo "compile=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
+          cat "$EVIDENCE/compile.log"
+          exit 0
+
+      - name: Compile the shared library
+        shell: bash
+        continue-on-error: true
+        run: |
+          set +e
+          target=""
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) target="x86_64-linux-gnu" ;;
+            macOS-ARM64) target="aarch64-macos" ;;
+            Windows-X64) target="x86_64-windows-gnu" ;;
+            *) target="" ;;
+          esac
+          if [ -z "$target" ]; then
+            echo "shared=SKIP($RUNNER_OS-$RUNNER_ARCH)" >> "$EVIDENCE/results.txt"
+            exit 0
+          fi
+          zig build shared -Dtarget="$target" -Doptimize=ReleaseSafe > "$EVIDENCE/shared.log" 2>&1
+          status=$?
+          echo "shared=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
+          cat "$EVIDENCE/shared.log"
+          exit 0
+
+      # Put the DLL beside the import library: everything that consumes this
+      # artifact looks in lib/.
+      - name: Place the Windows DLL in lib/
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ -f zig-out/bin/lattice.dll ]; then cp zig-out/bin/lattice.dll zig-out/lib/; fi
+
+      - name: Unit tests
+        shell: bash
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set +e
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # Several test binaries start at once; on Windows Zig 0.16 starts
+            # each with inheritable pipes and a sibling can hold the output.
+            zig build test -Dtarget=x86_64-windows-gnu --test-timeout 10m > "$EVIDENCE/unit.log" 2>&1
+          else
+            zig build test > "$EVIDENCE/unit.log" 2>&1
+          fi
+          status=$?
+          echo "unit=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
+          cat "$EVIDENCE/unit.log"
+          exit 0
+
+      - name: Integration tests
+        shell: bash
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set +e
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            zig build integration-test -Dtarget=x86_64-windows-gnu > "$EVIDENCE/integration.log" 2>&1
+          else
+            zig build integration-test > "$EVIDENCE/integration.log" 2>&1
+          fi
+          status=$?
+          echo "integration=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
+          cat "$EVIDENCE/integration.log"
+          exit 0
+
+      - name: Crash-recovery tests
+        shell: bash
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set +e
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            zig build crash-test -Dtarget=x86_64-windows-gnu > "$EVIDENCE/crash.log" 2>&1
+          else
+            zig build crash-test > "$EVIDENCE/crash.log" 2>&1
+          fi
+          status=$?
+          echo "crash=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
+          cat "$EVIDENCE/crash.log"
+          exit 0
+
+      - name: Deterministic fuzz corpus
+        shell: bash
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set +e
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            zig build fuzz -Dtarget=x86_64-windows-gnu > "$EVIDENCE/fuzz.log" 2>&1
+          else
+            zig build fuzz > "$EVIDENCE/fuzz.log" 2>&1
+          fi
+          status=$?
+          echo "fuzz=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$EVIDENCE/results.txt"
+          cat "$EVIDENCE/fuzz.log"
+          exit 0
+
+      - name: Collect evidence
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$EVIDENCE"
+          # The compiler and cache paths the whole run depended on.
+          {
+            echo "# SHA256 of retained evidence"
+            find "$EVIDENCE" -type f -name '*.log' -o -type f -name '*.txt' | sort | xargs sha256sum 2>/dev/null || true
+          } | tee "$EVIDENCE/SHA256SUMS.txt" || true
+          if [ -d zig-out ]; then
+            find zig-out -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' -o -name '*.a' -o -name '*.lib' \) \
+              | sort | xargs sha256sum 2>/dev/null | tee "$EVIDENCE/native-artifacts-SHA256SUMS.txt" || true
+          fi
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdc-evidence-native-${{ matrix.os }}
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload the shared library
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdc-shared-${{ matrix.os }}
+          path: zig-out/lib/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ========================================================================
+  # The targeted C ABI harness: compiled by a real C compiler, against the
+  # shared library the native job produced, on the same commit.
+  # ========================================================================
+  cabi:
+    name: C ABI harness (Linux x64)
+    runs-on: ubuntu-latest
+    needs: native
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.ref }}
+
+      - name: Download the shared library
+        uses: actions/download-artifact@v4
+        with:
+          name: cdc-shared-ubuntu-latest
+          path: zig-out/lib
+
+      - name: Record the shared library identity
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          sha256sum zig-out/lib/* | tee "$RUNNER_TEMP/evidence/native-sha256.txt"
+          ls -l zig-out/lib | tee "$RUNNER_TEMP/evidence/native-ls.txt"
+
+      - name: Compile the C harness against the shared library
+        shell: bash
+        run: |
+          set -e
+          cc --version | tee "$RUNNER_TEMP/evidence/cc.txt"
+          cc -std=c11 -I include tests/cdc_abi.c -o "$RUNNER_TEMP/cdc-abi-test" -L zig-out/lib -llattice -Wl,-rpath,"$PWD/zig-out/lib"
+          echo "compiled=PASS" | tee "$RUNNER_TEMP/evidence/results.txt"
+
+      - name: Run the C harness
+        shell: bash
+        run: |
+          set +e
+          "$RUNNER_TEMP/cdc-abi-test" > "$RUNNER_TEMP/evidence/cabi.log" 2>&1
+          status=$?
+          echo "cabi=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/cabi.log"
+          exit 0
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdc-evidence-cabi
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ========================================================================
+  # Bindings: compiled and run against the same shared library, on the same
+  # commit, with the pinned toolchains the architecture's matrix names.
+  # ========================================================================
+  bindings:
+    name: Bindings ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    needs: native
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Python 3.11
+            artifact: cdc-shared-ubuntu-latest
+            python: "3.11"
+            suite: python-3.11
+          - os: ubuntu-latest
+            label: Python 3.9
+            artifact: cdc-shared-ubuntu-latest
+            python: "3.9"
+            suite: python-3.9
+          - os: ubuntu-latest
+            label: Python 3.12
+            artifact: cdc-shared-ubuntu-latest
+            python: "3.12"
+            suite: python-3.12
+          - os: ubuntu-latest
+            label: TypeScript Node 20
+            artifact: cdc-shared-ubuntu-latest
+            node: "20"
+            suite: typescript
+          - os: ubuntu-latest
+            label: Go
+            artifact: cdc-shared-ubuntu-latest
+            suite: go
+          - os: ubuntu-latest
+            label: Java 21
+            artifact: cdc-shared-ubuntu-latest
+            suite: java
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.ref }}
+
+      - name: Download the shared library
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: zig-out/lib
+
+      - name: Set up Python
+        if: matrix.python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up Node.js
+        if: matrix.node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Set up Go
+        if: matrix.suite == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: bindings/go/go.mod
+
+      - name: Set up Java
+        if: matrix.suite == 'java'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Python bindings
+        if: matrix.suite == 'python-3.9' || matrix.suite == 'python-3.11' || matrix.suite == 'python-3.12'
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cd bindings/python
+          pip install -e ".[dev]" > "$RUNNER_TEMP/evidence/pip.log" 2>&1
+          LATTICE_LIB_PATH="$GITHUB_WORKSPACE/zig-out/lib" python -m pytest -v tests/test_cdc_bridge.py \
+            > "$RUNNER_TEMP/evidence/python-${{ matrix.suite }}.log" 2>&1
+          status=$?
+          echo "python-${{ matrix.suite }}=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/python-${{ matrix.suite }}.log"
+          exit 0
+
+      - name: Python binding lint
+        if: matrix.suite == 'python-3.11'
+        shell: bash
+        run: |
+          set +e
+          cd bindings/python
+          ruff check src/ > "$RUNNER_TEMP/evidence/ruff.log" 2>&1
+          echo "ruff=$([ $? -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          mypy src/ > "$RUNNER_TEMP/evidence/mypy.log" 2>&1
+          echo "mypy=$([ $? -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          exit 0
+
+      - name: TypeScript bindings
+        if: matrix.suite == 'typescript'
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cd bindings/typescript
+          npm ci --ignore-scripts > "$RUNNER_TEMP/evidence/npm-ci.log" 2>&1
+          npm run build > "$RUNNER_TEMP/evidence/tsc.log" 2>&1
+          build=$?
+          echo "tsc=$([ $build -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          LATTICE_LIB_PATH="$GITHUB_WORKSPACE/zig-out/lib" npm test -- --runInBand > "$RUNNER_TEMP/evidence/jest.log" 2>&1
+          status=$?
+          echo "typescript=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/jest.log"
+          exit 0
+
+      - name: Go bindings
+        if: matrix.suite == 'go'
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cd bindings/go
+          go test -tags repolocal ./... > "$RUNNER_TEMP/evidence/go.log" 2>&1
+          status=$?
+          echo "go=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/go.log"
+          exit 0
+
+      - name: Java bindings
+        if: matrix.suite == 'java'
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/evidence"
+          cd bindings/java
+          mvn --batch-mode clean test > "$RUNNER_TEMP/evidence/java.log" 2>&1
+          status=$?
+          echo "java=$([ $status -eq 0 ] && echo PASS || echo FAIL)" >> "$RUNNER_TEMP/evidence/results.txt"
+          cat "$RUNNER_TEMP/evidence/java.log"
+          exit 0
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdc-evidence-bindings-${{ matrix.label }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+          retention-days: 30
