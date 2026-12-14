@@ -4256,6 +4256,35 @@ pub const Database = struct {
         };
     }
 
+    /// The stream trees for a read that reports "no changefeed here" rather
+    /// than failing, as the CDC bridge's status, anchor, audit and verify
+    /// calls do. Null means no stream trees have ever existed on this handle.
+    pub fn streamTreesForStatus(self: *Self) ?stream_store_mod.TreeSet {
+        return self.streamTrees();
+    }
+
+    /// Whether a write transaction is open on this handle. The CDC bridge's
+    /// writable calls (enroll, trim) require a quiescent database, because
+    /// they write reserved metadata that a mid-statement writer would not
+    /// have seen.
+    pub fn hasActiveWriter(self: *Self) bool {
+        return self.active_writer_txn_id != null;
+    }
+
+    /// Whether the retention policy writes events at all. A policy of `off`
+    /// writes nothing and drops what there is, so no transaction can be
+    /// produced and every CDC read reports disabled rather than a gap.
+    pub fn changefeedRetentionOn(self: *Self) bool {
+        return self.changefeed_retention != .off;
+    }
+
+    /// The symbol-name resolver the CDC bridge uses to name the keys, labels
+    /// and edge types its events carry. Exposed so the bridge resolves
+    /// symbols through exactly the same path the record reader uses.
+    pub fn changefeedResolverForCdc(self: *Self) changefeed_mod.Resolver {
+        return self.changefeedResolver();
+    }
+
     fn streamTreesForWrite(self: *Self) DatabaseError!stream_store_mod.TreeSet {
         try self.ensureStreamTreesForWrite();
         return self.streamTrees() orelse DatabaseError.IoError;
@@ -6107,6 +6136,78 @@ pub const Database = struct {
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
         const trees = try self.streamTreesForWrite();
         changefeed_mod.enableAnchors(trees) catch |err| return err;
+        try self.sync();
+        self.page_manager.sync() catch return DatabaseError.IoError;
+    }
+
+    // -----------------------------------------------------------------------
+    // The versioned CDC bridge's durable history identity
+    // -----------------------------------------------------------------------
+
+    /// The reserved stream meta key holding this history's 16-byte identity.
+    ///
+    /// A key starting with 0 is no user stream's, which is the convention the
+    /// changefeed's other reserved meta keys already use, so this shares
+    /// their tree and their durability path rather than introducing a second
+    /// place a reader has to reconcile.
+    pub const cdc_history_key = "\x00latticedbsharp.cdc.history.v1";
+
+    /// This history's durable identity, or null when it was never enrolled.
+    /// The value is the 16 bytes as stored; an all-zero UUID is never written
+    /// by `enrollChangefeedCdc` and reads back as "not enrolled" so a caller
+    /// cannot mistake a zeroed record for a real identity.
+    pub fn changefeedHistory(self: *Self) (DatabaseError || changefeed_mod.Error)!?[16]u8 {
+        const trees = self.streamTrees() orelse return null;
+        const value = trees.meta.get(cdc_history_key) catch |err| return mapChangefeedError(err);
+        const bytes = value orelse return null;
+        defer trees.meta.freeValue(bytes);
+        if (bytes.len != 16) return changefeed_mod.Error.InvalidRecord;
+        var out: [16]u8 = undefined;
+        @memcpy(&out, bytes[0..16]);
+        return out;
+    }
+
+    /// Enroll this database for the versioned CDC bridge: durable history
+    /// identity, boundary tracking and anchors, in that order, each synced
+    /// before the next can be observed.
+    ///
+    /// The history identity is what makes an anchor meaningful across a
+    /// reopen, a restore or a clone: it is the value a caller's token must
+    /// match, and it is what lets a reader reject a different history
+    /// without comparing digests it cannot compute. Assigning it is
+    /// therefore the first act of enrollment, not an afterthought.
+    ///
+    /// Only a writable, quiescent, unenrolled database with no retained
+    /// events may enroll; `enableChangefeedAnchors` enforces the rest. A
+    /// second enrollment of the same completed identity is idempotent, and a
+    /// foreign identity is refused rather than replaced, because replacing
+    /// one would strand every anchor already written against it.
+    pub fn enrollChangefeedCdc(self: *Self, history: [16]u8) (DatabaseError || changefeed_mod.Error)!void {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (self.failed) return DatabaseError.IoError;
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        const zero = [_]u8{0} ** 16;
+        if (std.mem.eql(u8, &history, &zero)) return changefeed_mod.Error.InvalidRecord;
+
+        const existing = try self.changefeedHistory();
+        if (existing) |current| {
+            // Idempotent only for the exact same completed identity.
+            if (std.mem.eql(u8, &current, &history)) return;
+            return changefeed_mod.Error.InvalidRecord;
+        }
+
+        const trees = try self.streamTreesForWrite();
+        // Identity first: an enrollment that fails past this point leaves the
+        // history stored but unenrolled, which every later check refuses
+        // rather than reading.
+        trees.meta.put(cdc_history_key, &history) catch |err| return mapChangefeedError(err);
+        errdefer {
+            trees.meta.delete(cdc_history_key) catch {};
+        }
+
+        changefeed_mod.enableTransactionReads(trees) catch |err| return mapChangefeedError(err);
+        changefeed_mod.enableAnchors(trees) catch |err| return err;
+
         try self.sync();
         self.page_manager.sync() catch return DatabaseError.IoError;
     }

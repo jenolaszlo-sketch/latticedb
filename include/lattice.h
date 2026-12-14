@@ -887,6 +887,103 @@ lattice_error lattice_changefeed_status(
  * while a write transaction is open. */
 lattice_error lattice_changefeed_trim(lattice_database* db, uint64_t* removed_out);
 
+/* ==========================================================================
+ * The versioned CDC bridge: complete committed transactions with an
+ * independently verifiable boundary.
+ *
+ * The changefeed's generic stream never establishes completeness: its
+ * sequences are not transaction boundaries, and a reader cannot tell a cut
+ * transaction from a whole one. These eight additive calls expose exactly one
+ * complete committed transaction per read, with a certificate a caller can
+ * verify independently of this library. They add no handle type, no callback
+ * and no heap handle of their own: every output is written into a
+ * caller-owned buffer and nothing is retained after the call returns.
+ *
+ * Probe lattice_cdc_info_v1 before any other call. A library without the
+ * extension reports fewer than all seven capability bits, and a caller must
+ * not use it at all.
+ *
+ * Result codes, a domain separate from lattice_error. A CDC call reports what
+ * it learned about the change feed, not a file error:
+ *     0  OK            1  EMPTY (read)   2  NONE (anchor lookup)
+ *    -1  ARGUMENT     -2  UNSUPPORTED  -3  DISABLED (retention off)
+ *    -4  UNENROLLED   -5  GAP          -6  POSITION
+ *    -7  SIZE         -8  MISSING ANCHOR -9 MISMATCH
+ *   -10  HISTORY     -11  CORRUPT      -12 BUSY
+ *   -13  READ_ONLY   -14  IO           -15 MEMORY
+ *   -16  PROTOCOL (unknown or impossible; fail closed)
+ *
+ * On any result other than OK, no output is consumed and `used`/`removed`
+ * are zero. Nothing is written past the boundary a call reports.
+ * ========================================================================== */
+
+/* Bits 0..6 of *bits report the v1 capability set: 0 enrollment and identity,
+ * 1 status, 2 anchor lookup, 3 audit and verify, 4 bounded verified read,
+ * 5 trim, 6 the v2 anchor digest. High bits are reserved and never set by a
+ * conforming implementation. build_id receives the SHA-256 of the exact
+ * archived build-input manifest this library was built from, as 32 raw bytes.
+ * Returns 0. */
+int32_t lattice_cdc_info_v1(uint64_t* bits, uint8_t build_id[32]);
+
+/* Enroll this database for the CDC bridge: assign its durable 16-byte
+ * history identity, then enable boundary tracking and anchors, syncing each
+ * step before the next is observable. The identity is what an anchor means
+ * across a reopen, a restore or a clone, and what a caller's token must match.
+ *
+ * Only a writable, quiescent, unenrolled database with no retained events may
+ * enroll. The same completed identity is idempotent; a foreign identity is
+ * refused rather than replaced. Returns GAP when a retained prefix may begin
+ * mid-transaction and must be reconciled from a trusted snapshot instead. */
+int32_t lattice_cdc_enroll_v1(lattice_database* db, const uint8_t history[16]);
+
+/* Report the bridge's view of this history into status[56]:
+ *   0     retention mode (1 all, 2 last, 3 age, 4 off)
+ *   1     boundary tracking enrolled
+ *   2     anchors enrolled
+ *   3     retained history certified whole from the floor
+ *   4..7  zero
+ *   8     retention value (events, or milliseconds)
+ *   16    logical floor
+ *   24    oldest event held, or 0
+ *   32    last sequence assigned, or 0
+ *   40    history identity, or zeros when unenrolled
+ * A database that is off or unenrolled is described, not failed. */
+int32_t lattice_cdc_status_v1(lattice_database* db, uint8_t status[56]);
+
+/* Copy the greatest retained anchor at or before at_or_before (UINT64_MAX for
+ * the latest) into anchor[89] as the v2 record. Returns NONE when there is
+ * none, and GAP when the position is below the retained floor. */
+int32_t lattice_cdc_anchor_v1(lattice_database* db, uint64_t at_or_before,
+                              uint8_t anchor[89]);
+
+/* Audit the retained anchor chain: coverage, predecessor links, event
+ * recomputation, genesis, and any unanchored prefix. Diagnostic and
+ * O(retained history): never call it per poll. Returns GAP when a cut is
+ * attributable to retention, CORRUPT otherwise. */
+int32_t lattice_cdc_audit_v1(lattice_database* db);
+
+/* Verify a caller's token against this history and return without reading.
+ * The token is a native boundary only: history[16], one kind byte (0 origin,
+ * 1 exact anchor) and the 89 anchor bytes. Identity, enrollment, retention
+ * and position are all checked, and a nonzero position must match the stored
+ * anchor exactly, its range and all 89 bytes, recomputed from stored events.
+ * A predecessor-only lookup is never accepted. UINT64_MAX is not a position;
+ * use lattice_cdc_anchor_v1 to obtain one. */
+int32_t lattice_cdc_verify_v1(lattice_database* db, const uint8_t token[106]);
+
+/* Read one complete committed transaction after the verified boundary,
+ * preceded by its 89-byte anchor, into dst. EMPTY only at a validated tail.
+ * max_events must be 1..65536 and capacity 128..67108864: a transaction that
+ * does not fit is reported as SIZE with the cursor unchanged, never
+ * truncated. `used` receives the exact bytes written. */
+int32_t lattice_cdc_read_v1(lattice_database* db, const uint8_t token[106],
+                            uint64_t max_events, uint8_t* dst,
+                            uint64_t capacity, uint64_t* used);
+
+/* Apply the retention policy in full now and report how many events went in
+ * removed (may be NULL). Same storage behavior as lattice_changefeed_trim. */
+int32_t lattice_cdc_trim_v1(lattice_database* db, uint64_t* removed);
+
 lattice_error lattice_stream_set_offset(
     lattice_txn* txn,
     const char* stream,

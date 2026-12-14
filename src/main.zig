@@ -38,6 +38,8 @@ pub const stream = struct {
     pub const payload = @import("stream/payload.zig");
     pub const store = @import("stream/store.zig");
     pub const changefeed = @import("stream/changefeed.zig");
+    /// The versioned CDC bridge's wire format and bounded traversal.
+    pub const cdc_wire = @import("stream/cdc_wire.zig");
 };
 
 // Vector search
@@ -182,6 +184,14 @@ comptime {
     _ = &c_api.lattice_stream_get_last_sequence;
     _ = &c_api.lattice_changefeed_status;
     _ = &c_api.lattice_changefeed_trim;
+    _ = &c_api.lattice_cdc_info_v1;
+    _ = &c_api.lattice_cdc_enroll_v1;
+    _ = &c_api.lattice_cdc_status_v1;
+    _ = &c_api.lattice_cdc_anchor_v1;
+    _ = &c_api.lattice_cdc_audit_v1;
+    _ = &c_api.lattice_cdc_verify_v1;
+    _ = &c_api.lattice_cdc_read_v1;
+    _ = &c_api.lattice_cdc_trim_v1;
     _ = &c_api.lattice_stream_set_offset;
     _ = &c_api.lattice_stream_trim;
 }

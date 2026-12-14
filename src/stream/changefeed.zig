@@ -708,6 +708,72 @@ pub fn makeAnchor(trees: store.TreeSet, allocator: Allocator, batch: *const Batc
     };
 }
 
+/// The anchor a stored range `[first, first + count)` must have, recomputed
+/// from the events the store actually holds there.
+///
+/// The versioned CDC bridge reads a transaction's events and then asks for
+/// this, so the certificate it publishes is derived from the bytes it just
+/// returned rather than from an independent traversal. A mismatch means the
+/// store is inconsistent and is reported as corruption, never papered over.
+pub fn anchorForRange(
+    trees: store.TreeSet,
+    allocator: Allocator,
+    first: u64,
+    count: u64,
+) Error!Anchor {
+    if (first == 0 or count == 0) return Error.InvalidRecord;
+    if (count - 1 > std.math.maxInt(u64) - first) return Error.ValueTooLarge;
+    const last = first + (count - 1);
+
+    var previous_digest = [_]u8{0} ** 32;
+    if (try latestAnchor(trees)) |previous| {
+        if (previous.last_sequence < first) previous_digest = previous.digest;
+    }
+
+    return .{
+        .first_sequence = first,
+        .last_sequence = last,
+        .event_count = count,
+        .previous_digest = previous_digest,
+        .digest = try digestStoredRange(trees, allocator, first, last),
+    };
+}
+
+/// Recompute the digest of a stored range, following the same canonical
+/// encoding as `digestBatch`: symbol ids replaced by first-appearance
+/// ordinals, predecessor link not an input.
+fn digestStoredRange(
+    trees: store.TreeSet,
+    allocator: Allocator,
+    first: u64,
+    last: u64,
+) Error![32]u8 {
+    var hasher = digestInit();
+    digestField(&hasher, first);
+    digestField(&hasher, last - first + 1);
+    var ranks: std.AutoHashMapUnmanaged(u16, u16) = .empty;
+    defer ranks.deinit(allocator);
+    var scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer scratch.deinit(allocator);
+    var iter = try MergedIterator.init(allocator, trees.events, first);
+    defer iter.deinit();
+    var expected = first;
+    while (try iter.next()) |ev| {
+        if (ev.sequence > last) break;
+        if (ev.sequence != expected) return Error.InvalidRecord;
+        if (!ev.compact) return Error.InvalidRecord;
+        const canonical = try canonicalEvent(allocator, &ranks, ev.value, &scratch);
+        digestField(&hasher, @intCast(canonical.len));
+        hasher.update(canonical);
+        expected += 1;
+        try iter.consume();
+    }
+    if (expected != last + 1) return Error.InvalidRecord;
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 /// The greatest anchor at or before `position`. Only a boundary whose whole
 /// transaction is retained is returned: a trim removes the anchor of a
 /// transaction the floor cut, so a partially retained transaction has no
@@ -833,7 +899,12 @@ pub fn anchorState(trees: store.TreeSet, allocator: Allocator) Error!AnchorStatu
 /// first-appearance ordinals, predecessor link not an input). False when any
 /// event in the claimed range is missing, duplicated into a gap, altered, or
 /// not a compact event.
-fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: Anchor) Error!bool {
+///
+/// Exposed for the versioned CDC bridge, which verifies a caller's token
+/// against the store before it reads anything. It is a reference algorithm,
+/// not a public callable: the bridge's own error mapping decides what a
+/// failure means.
+pub fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: Anchor) Error!bool {
     var hasher = digestInit();
     digestField(&hasher, anchor.first_sequence);
     digestField(&hasher, anchor.event_count);
@@ -948,6 +1019,13 @@ const last_key = [_]u8{store.changes_stream.len} ++ store.changes_stream;
 
 pub fn setLastSequence(trees: store.TreeSet, sequence: u64) Error!void {
     try putU64(trees.meta, last_key, sequence);
+}
+
+/// The floor that is known to be a true transaction start, or null when
+/// boundary tracking was never enrolled. Zero means the surviving prefix is
+/// partial or cannot be certified.
+pub fn transactionFloor(trees: store.TreeSet) Error!?u64 {
+    return getU64(trees.meta, transaction_floor_key);
 }
 
 /// Every event with a sequence below the floor has been dropped (or was
@@ -1519,6 +1597,9 @@ pub const TransactionReadError = Error || error{
     TrackingUnavailable,
     HistoryGap,
     InvalidPosition,
+    /// The transaction walk's position and batch failures, which the record
+    /// reader and the versioned CDC bridge share.
+    InvalidPositionOrBatch,
     BatchTooLarge,
 };
 
@@ -1544,30 +1625,103 @@ pub fn readTransaction(
     if (start > last) return null;
     if (start < low or (start == low and certified_floor != low)) return error.HistoryGap;
 
-    var iter = try MergedIterator.init(allocator, trees.events, start);
-    defer iter.deinit();
+    var walk = try TransactionWalk.init(allocator, trees, start, last, max_events);
+    defer walk.deinit();
     var records: std.ArrayListUnmanaged(store.Record) = .empty;
     errdefer {
         for (records.items) |*record| record.deinit(allocator);
         records.deinit(allocator);
     }
-    var expected = start;
-    while (true) {
-        const item = (try iter.next()) orelse return Error.InvalidRecord;
-        if (item.sequence != expected) return Error.InvalidRecord;
-        if (!item.compact) return error.TrackingUnavailable;
-        const event = try decode(item.value);
-        if (event.commit_ms != null and records.items.len > 0) break;
-        if (event.commit_ms == null and records.items.len == 0) return error.InvalidPosition;
-        if (records.items.len == max_events) return error.BatchTooLarge;
+    while (try walk.next()) |event| {
         try records.ensureUnusedCapacity(allocator, 1);
-        records.appendAssumeCapacity(try toRecord(allocator, item.sequence, event, resolver));
-        if (expected == last) break;
-        expected += 1;
-        try iter.consume();
+        records.appendAssumeCapacity(try toRecord(allocator, event.sequence, try decode(event.bytes), resolver));
     }
     return .{ .allocator = allocator, .records = try records.toOwnedSlice(allocator) };
 }
+
+// ---------------------------------------------------------------------------
+// One complete transaction, as stored bytes
+// ---------------------------------------------------------------------------
+
+/// One event of a transaction, as stored. `bytes` is valid until the walk
+/// advances past it.
+pub const TransactionEvent = struct {
+    sequence: u64,
+    bytes: []const u8,
+};
+
+/// Walks one complete compact transaction from `start`, as stored bytes.
+///
+/// This is the traversal `readTransaction` is built on, factored out so the
+/// versioned CDC bridge reads exactly the same transaction boundaries the
+/// record reader has always returned. Both boundaries and both failure modes
+/// are shared: sequences are consecutive, every event is compact, the first
+/// carries the transaction header, and the walk stops at the next
+/// transaction's header.
+///
+/// `max_events` is the caller's ceiling; `last` is the last sequence the
+/// store has handed out, which bounds a transaction that runs to the tail.
+pub const TransactionWalk = struct {
+    allocator: Allocator,
+    iter: MergedIterator,
+    /// The next sequence the walk expects.
+    expected: u64,
+    /// The sequence the transaction must not pass.
+    last: u64,
+    /// The caller's event ceiling for this transaction.
+    max_events: usize,
+    /// The first sequence of the transaction, once the first event is seen.
+    first_sequence: u64 = 0,
+    /// How many events have been handed out.
+    seen: usize = 0,
+    /// Set once the walk has reached its end.
+    at_end: bool = false,
+
+    pub fn init(allocator: Allocator, trees: store.TreeSet, start: u64, last: u64, max_events: usize) Error!TransactionWalk {
+        if (max_events == 0) return error.InvalidPositionOrBatch;
+        return .{
+            .allocator = allocator,
+            .iter = try MergedIterator.init(allocator, trees.events, start),
+            .expected = start,
+            .last = last,
+            .max_events = max_events,
+        };
+    }
+
+    pub fn deinit(self: *TransactionWalk) void {
+        self.iter.deinit();
+    }
+
+    /// The next event of the transaction, or null when it is complete:
+    /// either the next event starts a new transaction, or the walk reached
+    /// the store's last sequence. `BatchTooLarge` is raised when the
+    /// transaction would run past `max_events`.
+    pub fn next(self: *TransactionWalk) Error!?TransactionEvent {
+        if (self.at_end) return null;
+        const item = (try self.iter.next()) orelse return Error.InvalidRecord;
+        if (item.sequence != self.expected) return Error.InvalidRecord;
+        if (!item.compact) return error.TrackingUnavailable;
+        const event = try decode(item.value);
+        if (event.commit_ms != null and self.seen > 0) {
+            // The next transaction starts here. The iterator stays on it.
+            self.at_end = true;
+            return null;
+        }
+        if (event.commit_ms == null and self.seen == 0) return error.InvalidPositionOrBatch;
+        if (self.seen == self.max_events) return error.BatchTooLarge;
+
+        const out = TransactionEvent{ .sequence = item.sequence, .bytes = item.value };
+        if (self.seen == 0) self.first_sequence = item.sequence;
+        self.seen += 1;
+        if (self.expected == self.last) {
+            self.at_end = true;
+            return out;
+        }
+        self.expected += 1;
+        self.iter.consume() catch |err| return err;
+        return out;
+    }
+};
 
 /// Events held and the bytes their keys and values take.
 pub const Size = struct {
