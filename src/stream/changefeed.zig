@@ -507,6 +507,35 @@ fn recordTransactionFloor(trees: store.TreeSet, low: u64, whole: bool) Error!voi
 // never grows anchor metadata.
 const anchor_flag_key = "\x00changefeed.anchors";
 
+/// The reserved stream meta key holding a history's 16-byte identity.
+///
+/// It lives here, with the changefeed's other reserved keys, because it is
+/// the same kind of thing: durable, opt-in, written under the same lock and
+/// by the same sync path, and never a user stream's. The leading zero byte is
+/// what keeps it out of the user-stream namespace, exactly as the comment at
+/// the head of this section says.
+pub const cdc_history_key = "\x00latticedbsharp.cdc.history.v1";
+
+/// Record `history` as this store's durable CDC identity. The value is the 16
+/// bytes as stored, so a caller can compare it byte for byte.
+pub fn setCdcHistory(trees: store.TreeSet, history: [16]u8) Error!void {
+    trees.meta.put(cdc_history_key, &history) catch |err| return mapBTreeError(err);
+}
+
+/// This store's durable CDC identity, or null when it was never enrolled.
+/// An all-zero value is a valid record that `setCdcHistory` refuses to write,
+/// so a zeroed record can only be corruption and is reported as such rather
+/// than read as an identity.
+pub fn cdcHistory(trees: store.TreeSet) Error!?[16]u8 {
+    const value = trees.meta.get(cdc_history_key) catch |err| return mapBTreeError(err);
+    const bytes = value orelse return null;
+    defer trees.meta.freeValue(bytes);
+    if (bytes.len != 16) return Error.InvalidRecord;
+    var out: [16]u8 = undefined;
+    @memcpy(&out, bytes[0..16]);
+    return out;
+}
+
 // One entry per retained complete transaction, keyed by its last sequence in
 // big-endian order. A backward range therefore finds the greatest boundary at
 // or before a reader's position.
@@ -1603,6 +1632,15 @@ pub const TransactionReadError = Error || error{
     BatchTooLarge,
 };
 
+/// What the shared transaction walk can fail with. The record reader's
+/// `TransactionReadError` is a superset of this, so the versioned CDC bridge
+/// — which walks the same transactions but reports its own outcome domain —
+/// sees the walk's exact failures rather than a subset of them.
+pub const WalkError = Error || error{
+    InvalidPositionOrBatch,
+    BatchTooLarge,
+};
+
 /// Return one complete compact transaction. Null starts at the retention floor;
 /// zero explicitly resumes from origin. Hold the database read guard throughout.
 pub fn readTransaction(
@@ -1677,7 +1715,7 @@ pub const TransactionWalk = struct {
     /// Set once the walk has reached its end.
     at_end: bool = false,
 
-    pub fn init(allocator: Allocator, trees: store.TreeSet, start: u64, last: u64, max_events: usize) Error!TransactionWalk {
+    pub fn init(allocator: Allocator, trees: store.TreeSet, start: u64, last: u64, max_events: usize) WalkError!TransactionWalk {
         if (max_events == 0) return error.InvalidPositionOrBatch;
         return .{
             .allocator = allocator,
@@ -1696,7 +1734,7 @@ pub const TransactionWalk = struct {
     /// either the next event starts a new transaction, or the walk reached
     /// the store's last sequence. `BatchTooLarge` is raised when the
     /// transaction would run past `max_events`.
-    pub fn next(self: *TransactionWalk) Error!?TransactionEvent {
+    pub fn next(self: *TransactionWalk) WalkError!?TransactionEvent {
         if (self.at_end) return null;
         const item = (try self.iter.next()) orelse return Error.InvalidRecord;
         if (item.sequence != self.expected) return Error.InvalidRecord;

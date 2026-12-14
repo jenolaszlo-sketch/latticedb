@@ -140,10 +140,13 @@ pub const QuotaAllocator = struct {
         self.live = if (n > self.live) 0 else self.live - n;
     }
 
+    // The four vtable entries forward to the parent's vtable directly rather
+    // than through its high-level typed methods: `Allocator.alloc` is
+    // `alloc(comptime T, n)`, and this layer must speak the raw vtable shape.
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_address: usize) ?[*]u8 {
         const self: *QuotaAllocator = @ptrCast(@alignCast(ctx));
         if (!self.admit(len)) return null;
-        const memory = self.parent.alloc(len, alignment, ret_address) orelse {
+        const memory = self.parent.vtable.alloc(self.parent.ptr, len, alignment, ret_address) orelse {
             self.release(len);
             return null;
         };
@@ -159,13 +162,13 @@ pub const QuotaAllocator = struct {
             // in place the reservation is rolled back.
             const before = self.live;
             self.live += grow;
-            if (!self.parent.resize(memory, alignment, new_len, ret_address)) {
+            if (!self.parent.vtable.resize(self.parent.ptr, memory, alignment, new_len, ret_address)) {
                 self.live = before;
                 return false;
             }
             return true;
         }
-        if (!self.parent.resize(memory, alignment, new_len, ret_address)) return false;
+        if (!self.parent.vtable.resize(self.parent.ptr, memory, alignment, new_len, ret_address)) return false;
         self.release(memory.len - new_len);
         return true;
     }
@@ -177,13 +180,13 @@ pub const QuotaAllocator = struct {
             const grow = new_len - memory.len;
             const before = self.live;
             self.live += grow;
-            const moved = self.parent.remap(memory, alignment, new_len, ret_address) orelse {
+            const moved = self.parent.vtable.remap(self.parent.ptr, memory, alignment, new_len, ret_address) orelse {
                 self.live = before;
                 return null;
             };
             return moved;
         }
-        const moved = self.parent.remap(memory, alignment, new_len, ret_address) orelse return null;
+        const moved = self.parent.vtable.remap(self.parent.ptr, memory, alignment, new_len, ret_address) orelse return null;
         self.release(memory.len - new_len);
         return moved;
     }
@@ -191,7 +194,7 @@ pub const QuotaAllocator = struct {
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_address: usize) void {
         const self: *QuotaAllocator = @ptrCast(@alignCast(ctx));
         self.release(memory.len);
-        self.parent.free(memory, alignment, ret_address);
+        self.parent.vtable.free(self.parent.ptr, memory, alignment, ret_address);
     }
 
     /// Bytes still live through this allocator. Zero after a clean teardown;

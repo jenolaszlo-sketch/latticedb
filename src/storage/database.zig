@@ -6144,27 +6144,10 @@ pub const Database = struct {
     // The versioned CDC bridge's durable history identity
     // -----------------------------------------------------------------------
 
-    /// The reserved stream meta key holding this history's 16-byte identity.
-    ///
-    /// A key starting with 0 is no user stream's, which is the convention the
-    /// changefeed's other reserved meta keys already use, so this shares
-    /// their tree and their durability path rather than introducing a second
-    /// place a reader has to reconcile.
-    pub const cdc_history_key = "\x00latticedbsharp.cdc.history.v1";
-
     /// This history's durable identity, or null when it was never enrolled.
-    /// The value is the 16 bytes as stored; an all-zero UUID is never written
-    /// by `enrollChangefeedCdc` and reads back as "not enrolled" so a caller
-    /// cannot mistake a zeroed record for a real identity.
     pub fn changefeedHistory(self: *Self) (DatabaseError || changefeed_mod.Error)!?[16]u8 {
         const trees = self.streamTrees() orelse return null;
-        const value = trees.meta.get(cdc_history_key) catch |err| return mapChangefeedError(err);
-        const bytes = value orelse return null;
-        defer trees.meta.freeValue(bytes);
-        if (bytes.len != 16) return changefeed_mod.Error.InvalidRecord;
-        var out: [16]u8 = undefined;
-        @memcpy(&out, bytes[0..16]);
-        return out;
+        return changefeed_mod.cdcHistory(trees);
     }
 
     /// Enroll this database for the versioned CDC bridge: durable history
@@ -6200,9 +6183,9 @@ pub const Database = struct {
         // Identity first: an enrollment that fails past this point leaves the
         // history stored but unenrolled, which every later check refuses
         // rather than reading.
-        trees.meta.put(cdc_history_key, &history) catch |err| return mapChangefeedError(err);
+        changefeed_mod.setCdcHistory(trees, history) catch |err| return err;
         errdefer {
-            trees.meta.delete(cdc_history_key) catch {};
+            trees.meta.delete(changefeed_mod.cdc_history_key) catch {};
         }
 
         changefeed_mod.enableTransactionReads(trees) catch |err| return mapChangefeedError(err);

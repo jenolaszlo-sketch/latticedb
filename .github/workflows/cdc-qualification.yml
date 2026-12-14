@@ -10,18 +10,15 @@ name: CDC candidate qualification
 # is not evidence that compilation occurred. Every job below writes its own
 # result file, and those files are uploaded as artifacts so a run can be
 # judged from the artifacts rather than from the badge.
+#
+# It carries no workflow_dispatch trigger: that trigger is discovered from the
+# default branch, which this workflow must not touch, so it would fail here
+# for a reason that has nothing to do with the candidate.
 
 on:
   push:
     branches:
       - cdc/v1-native-bridge-s01
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: "Candidate commit to qualify (empty for the branch head)"
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
@@ -50,8 +47,7 @@ jobs:
           - windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.commit || github.ref }}
+
 
       - name: Record the checked-out identity and toolchain
         shell: bash
@@ -252,8 +248,7 @@ jobs:
     if: ${{ !cancelled() }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.commit || github.ref }}
+
 
       - name: Download the shared library
         uses: actions/download-artifact@v4
@@ -338,8 +333,7 @@ jobs:
             suite: java
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.commit || github.ref }}
+
 
       - name: Download the shared library
         uses: actions/download-artifact@v4
