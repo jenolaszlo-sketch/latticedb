@@ -1978,7 +1978,9 @@ def _cdc_count(value: Any, what: str) -> int:
         raise TypeError(f"{what} must be an integer, not {type(value).__name__}")
     if not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
         raise ValueError(f"{what} does not fit in an unsigned 64-bit value")
-    return value
+    # The int() is what makes the declared return type honest: isinstance
+    # narrows to int, but the checker sees the original Any.
+    return int(value)
 
 
 class CdcStatus:

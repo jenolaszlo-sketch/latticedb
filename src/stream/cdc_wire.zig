@@ -607,7 +607,7 @@ pub fn readBoundedBatch(
             error.BatchTooLarge => return WireError.BatchLimit,
             else => return WireError.Corrupt,
         };
-        const event_bytes = next orelse break;
+        const event_bytes = next.?.bytes;
         const sequence = next.?.sequence;
 
         if (events == 0) first = sequence;
