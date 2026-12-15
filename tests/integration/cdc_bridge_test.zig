@@ -25,7 +25,7 @@ fn cleanup(path: []const u8) void {
     }
 }
 
-fn open(path: []const u8, retention: changefeed.Retention) !Database {
+fn open(path: []const u8, retention: ?changefeed.Retention) !Database {
     return try Database.open(std.testing.allocator, path, .{
         .create = true,
         .config = .{ .enable_fts = false, .auto_checkpoint = null, .changefeed_retention = retention },
@@ -395,7 +395,7 @@ test "cdc bridge: trim and audit" {
     cleanup(path);
     defer cleanup(path);
 
-    var db = try open(path, .last(4));
+    var db = try open(path, .keep_last(4));
     defer db.close();
     try enroll(db, HISTORY);
 
