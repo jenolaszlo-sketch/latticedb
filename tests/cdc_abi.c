@@ -606,7 +606,7 @@ static void test_audit_and_trim(void) {
 
     static uint8_t buffer[1 << 20];
     uint64_t used = 0;
-    int rc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &used);
+    rc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &used);
     check_eq(rc, CDC_EMPTY, "the retained tail reads EMPTY");
 
     check_eq(lattice_cdc_audit_v1(db), CDC_GAP, "the cut prefix audits as GAP");
