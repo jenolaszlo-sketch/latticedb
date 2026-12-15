@@ -30,6 +30,7 @@ const lupk_upgrade_id_keys_test = @import("lupk_upgrade_id_keys_test.zig");
 const lcf_changefeed_golden_test = @import("lcf_changefeed_golden_test.zig");
 const lcf_changefeed_order_test = @import("lcf_changefeed_order_test.zig");
 const lcf_changefeed_retention_test = @import("lcf_changefeed_retention_test.zig");
+const lcf_changefeed_anchor_test = @import("lcf_changefeed_anchor_test.zig");
 const lcy_cypher_features_test = @import("lcy_cypher_features_test.zig");
 const lnl_nolog_test = @import("lnl_nolog_test.zig");
 const lse_fts_space_test = @import("lse_fts_space_test.zig");
@@ -39,6 +40,7 @@ const lse_vector_filter_test = @import("lse_vector_filter_test.zig");
 const lcy_cypher_phase2_test = @import("lcy_cypher_phase2_test.zig");
 const lnp_null_property_test = @import("lnp_null_property_test.zig");
 const lbl_bulk_apply_test = @import("lbl_bulk_apply_test.zig");
+const cdc_bridge_test = @import("cdc_bridge_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -84,6 +86,7 @@ test {
     _ = lcf_changefeed_golden_test;
     _ = lcf_changefeed_order_test;
     _ = lcf_changefeed_retention_test;
+    _ = lcf_changefeed_anchor_test;
     // OPTIONAL MATCH, UNION, CASE, comprehensions, paths, CALL, FOREACH
     _ = lcy_cypher_features_test;
     // Transactions on a database opened without a log
@@ -98,6 +101,9 @@ test {
     _ = lcy_cypher_phase2_test;
     // A null in a Cypher property map removes the property, never stores it
     _ = lnp_null_property_test;
+
+    // Native CDC Bridge v1 integration tests (S01)
+    _ = cdc_bridge_test;
 }
 
 test "integration test runner initialized" {

@@ -4,6 +4,19 @@ const version = "0.19.0";
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    // The managed CDC build profile. It is a build-time selection, not a
+    // runtime switch, and it is recorded in the emitted flags so every test
+    // and every downstream can prove which profile produced a binary. The
+    // ordinary non-managed build is unchanged when it is off.
+    const managed_cdc = b.option(
+        bool,
+        "managed-cdc",
+        "build the separately tested managed CDC bridge profile (the lattice_cdc_*_v1 exports)",
+    ) orelse false;
+    const profile_options = b.addOptions();
+    profile_options.addOption(bool, "managed_cdc", managed_cdc);
+
     const compat_module = b.createModule(.{
         .root_source_file = b.path("src/compat.zig"),
         .target = target,
@@ -22,6 +35,7 @@ pub fn build(b: *std.Build) void {
     // Add self-import so internal files can use @import("lattice")
     lib_module.addImport("lattice", lib_module);
     lib_module.addImport("compat", compat_module);
+    lib_module.addOptions("build_options", profile_options);
     lib_module.link_libc = true;
 
     // Core static library
@@ -242,6 +256,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     integration_test_module.addImport("compat", compat_module);
+    integration_test_module.addOptions("build_options", profile_options);
     integration_test_module.link_libc = true;
 
     // The CLI tests run the built binary, so they are handed its path.

@@ -240,6 +240,30 @@ export interface LatticeBindings {
     last_sequence_out: Buffer
   ) => number;
   lattice_changefeed_trim?: (db: unknown, removed_out: Buffer) => number;
+  /* The versioned CDC bridge. Every output is a caller-owned buffer of the
+   * exact size the C ABI names; nothing is retained after the call. */
+  lattice_cdc_info_v1?: (bits_out: Buffer, build_id: Buffer) => number;
+  lattice_cdc_enroll_v1?: (db: unknown, history: Buffer) => number;
+  lattice_cdc_status_v1?: (db: unknown, status: Buffer) => number;
+  lattice_cdc_anchor_v1?: (
+    db: unknown,
+    at_or_before: bigint,
+    anchor: Buffer
+  ) => number;
+  lattice_cdc_audit_v1?: (db: unknown) => number;
+  lattice_cdc_verify_v1?: (db: unknown, token: Buffer) => number;
+  /* dst is caller-owned and capacity bytes long; the C ABI carries its length
+   * in capacity, never a NUL terminator. max_events must be 1..65536 and
+   * capacity 128..67108864, and outside those bounds the call reports Size. */
+  lattice_cdc_read_v1?: (
+    db: unknown,
+    token: Buffer,
+    max_events: bigint,
+    dst: Buffer,
+    capacity: bigint,
+    used: Buffer
+  ) => number;
+  lattice_cdc_trim_v1?: (db: unknown, removed: Buffer) => number;
   lattice_deserialize?: (
     bytes: Uint8Array,
     len: number,
@@ -826,6 +850,45 @@ function createBindings(): LatticeBindings {
     lattice_changefeed_trim: tryOptionalFunc(lib, 'lattice_changefeed_trim', 'int', [
       DatabasePtr,
       koffi.out(koffi.pointer('uint64')), // removed_out
+    ]),
+    /* The versioned CDC bridge: lattice_cdc_*_v1. Caller owns every buffer, so
+     * each fixed-size byte array is a plain uint8_t* whose length is the one
+     * the C ABI names, never a NUL-terminated string. */
+    lattice_cdc_info_v1: tryOptionalFunc(lib, 'lattice_cdc_info_v1', 'int', [
+      koffi.out(koffi.pointer('uint64')), // bits
+      'uint8_t*', // build_id[32]
+    ]),
+    lattice_cdc_enroll_v1: tryOptionalFunc(lib, 'lattice_cdc_enroll_v1', 'int', [
+      DatabasePtr,
+      'uint8_t*', // history[16]
+    ]),
+    lattice_cdc_status_v1: tryOptionalFunc(lib, 'lattice_cdc_status_v1', 'int', [
+      DatabasePtr,
+      'uint8_t*', // status[56]
+    ]),
+    lattice_cdc_anchor_v1: tryOptionalFunc(lib, 'lattice_cdc_anchor_v1', 'int', [
+      DatabasePtr,
+      'uint64', // at_or_before
+      'uint8_t*', // anchor[89]
+    ]),
+    lattice_cdc_audit_v1: tryOptionalFunc(lib, 'lattice_cdc_audit_v1', 'int', [
+      DatabasePtr,
+    ]),
+    lattice_cdc_verify_v1: tryOptionalFunc(lib, 'lattice_cdc_verify_v1', 'int', [
+      DatabasePtr,
+      'uint8_t*', // token[106]
+    ]),
+    lattice_cdc_read_v1: tryOptionalFunc(lib, 'lattice_cdc_read_v1', 'int', [
+      DatabasePtr,
+      'uint8_t*', // token[106]
+      'uint64', // max_events
+      'uint8_t*', // dst, caller-owned, capacity bytes
+      'uint64', // capacity
+      koffi.out(koffi.pointer('uint64')), // used
+    ]),
+    lattice_cdc_trim_v1: tryOptionalFunc(lib, 'lattice_cdc_trim_v1', 'int', [
+      DatabasePtr,
+      koffi.out(koffi.pointer('uint64')), // removed
     ]),
     lattice_serialize: tryOptionalFunc(lib, 'lattice_serialize', 'int', [
       DatabasePtr,

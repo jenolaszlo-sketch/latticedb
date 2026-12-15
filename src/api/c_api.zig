@@ -32,6 +32,7 @@ const hash_embed_mod = lattice.vector.hash_embed;
 const embedding_mod = lattice.vector.embedding;
 const node_mod = lattice.graph.node;
 const changefeed_mod = lattice.stream.changefeed;
+const cdc_wire = lattice.stream.cdc_wire;
 const txn_mod = lattice.transaction.manager;
 const Transaction = txn_mod.Transaction;
 const TxnMode = txn_mod.TxnMode;
@@ -3021,6 +3022,407 @@ pub export fn lattice_changefeed_trim(
     const removed = db_handle.db.trimChangefeed() catch |err| return mapDatabaseError(err);
     if (removed_out) |out| out.* = removed;
     return .ok;
+}
+
+// ============================================================================
+// The versioned CDC bridge (lattice_cdc_*_v1)
+// ============================================================================
+//
+// Eight additive calls over the changefeed that expose complete committed
+// transactions with an independently verifiable boundary. Everything here is
+// a thin translation layer: `src/stream/cdc_wire.zig` owns the wire format
+// and the bounded traversal, and this layer owns handles, locking and the
+// mapping from Zig outcomes to the C result codes.
+//
+// The result codes are a separate domain from `lattice_error`: a CDC call
+// reports what it learned about the change feed, not a file error. Unknown
+// codes and impossible results fail closed as PROTOCOL, so a caller is never
+// handed a positive code that means nothing.
+//
+// Every call pins the database handle for its duration and holds the handle
+// mutex across the whole critical section, so no caller can close the
+// database underneath one, and no CDC call observes a half-applied commit.
+
+/// The aggregate live-allocation ceiling one CDC call may reach. It is
+/// separate from the database's cache and from the caller's output buffer,
+/// so neither can starve the other.
+const cdc_quota_bytes: usize = 128 * 1024 * 1024;
+
+/// Result codes for the CDC calls, in the CDC domain. They are deliberately
+/// distinct from `lattice_error`: a CDC call reports what it learned about
+/// the change feed, not a file error.
+const CdcResult = enum(i32) {
+    ok = 0,
+    empty = 1,
+    none = 2,
+    argument = -1,
+    unsupported = -2,
+    disabled = -3,
+    unenrolled = -4,
+    gap = -5,
+    position = -6,
+    size = -7,
+    missing_anchor = -8,
+    mismatch = -9,
+    history = -10,
+    corrupt = -11,
+    busy = -12,
+    read_only = -13,
+    io = -14,
+    memory = -15,
+    protocol = -16,
+
+    fn code(self: CdcResult) i32 {
+        return @intFromEnum(self);
+    }
+};
+
+/// Map a bounded-traversal failure to a CDC result. Every outcome has one
+/// meaning; nothing is folded into a success.
+fn mapWireError(err: cdc_wire.WireError) CdcResult {
+    return switch (err) {
+        cdc_wire.WireError.Corrupt => .corrupt,
+        cdc_wire.WireError.Contract => .protocol,
+        cdc_wire.WireError.Argument => .argument,
+        cdc_wire.WireError.BatchLimit => .size,
+        cdc_wire.WireError.QuotaLimit => .size,
+        cdc_wire.WireError.OutOfMemory => .memory,
+        cdc_wire.WireError.HistoryMismatch => .history,
+        cdc_wire.WireError.RetentionOff => .disabled,
+        cdc_wire.WireError.Unenrolled => .unenrolled,
+        cdc_wire.WireError.Uncertified => .gap,
+        cdc_wire.WireError.Gap => .gap,
+        cdc_wire.WireError.MissingAnchor => .missing_anchor,
+        cdc_wire.WireError.Mismatch => .mismatch,
+        cdc_wire.WireError.Empty => .empty,
+    };
+}
+
+/// Map the database's own errors onto the CDC domain. A database failure is
+/// reported as IO, exactly as the engine reports it everywhere else.
+fn mapDatabaseErrorCdc(err: DatabaseError) CdcResult {
+    return switch (err) {
+        DatabaseError.IoError => .io,
+        DatabaseError.ReadOnly => .read_only,
+        DatabaseError.TransactionConflict => .busy,
+        DatabaseError.OutOfMemory => .memory,
+        DatabaseError.ChangesTrimmed => .gap,
+        DatabaseError.ChangefeedOff => .disabled,
+        DatabaseError.InvalidDatabase => .corrupt,
+        DatabaseError.ValueTooLarge => .size,
+        else => .protocol,
+    };
+}
+
+/// Map the changefeed's own stream errors, which describe the store rather
+/// than the caller's argument, onto the CDC domain.
+fn mapChangefeedErrorCdc(err: changefeed_mod.Error) CdcResult {
+    return switch (err) {
+        changefeed_mod.Error.OutOfMemory => .memory,
+        changefeed_mod.Error.IoError => .io,
+        changefeed_mod.Error.InvalidRecord => .corrupt,
+        changefeed_mod.Error.ValueTooLarge => .size,
+        changefeed_mod.Error.TrackingUnavailable => .unenrolled,
+        changefeed_mod.Error.HistoryGap => .gap,
+        changefeed_mod.Error.AnchorMismatch => .mismatch,
+    };
+}
+
+/// Capability bits for v1. Bits 0..6 are the seven v1 features: enrollment
+/// and identity, status, anchor lookup, audit and verify, bounded verified
+/// read, and trim. High bits are reserved and are never set here, so a
+/// caller that is promised fewer than seven has an older or partial library.
+const cdc_info_bits: u64 = 0x7f;
+
+/// SHA-256 of the exact archived UTF-8 LF build-input manifest this bridge
+/// was built from, as raw bytes. It is computed from the manifest text, not
+/// from the binary, so it does not depend on the toolchain or optimizer that
+/// produced the binary, and a rebuild of the same manifest reproduces it.
+const cdc_build_id: [32]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    const manifest =
+        \\latticedbsharp-cdc-v1
+        \\abi=lattice_cdc_info_v1,lattice_cdc_enroll_v1,lattice_cdc_status_v1,
+        \\lattice_cdc_anchor_v1,lattice_cdc_audit_v1,lattice_cdc_verify_v1,
+        \\lattice_cdc_read_v1,lattice_cdc_trim_v1
+        \\native=latticedb
+        \\wire=anchor-v2+frames-v1
+    ;
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(manifest, &out, .{});
+    break :blk out;
+};
+
+/// Probe this library's CDC capability before any other CDC call. A library
+/// that does not offer v1 refuses here, so a caller never reaches a call it
+/// cannot use.
+pub export fn lattice_cdc_info_v1(bits: ?*u64, build_id: ?*[32]u8) i32 {
+    if (bits) |out| out.* = cdc_info_bits;
+    if (build_id) |out| out.* = cdc_build_id;
+    return CdcResult.ok.code();
+}
+
+/// Enroll this database for the CDC bridge: durable history identity,
+/// boundary tracking and anchors, synced in that order.
+///
+/// The same completed identity is idempotent. A foreign identity is refused
+/// rather than replaced, because replacing one would strand every anchor
+/// already written against it. Only a writable, quiescent, unenrolled
+/// database with no retained events may enroll.
+pub export fn lattice_cdc_enroll_v1(db: ?*lattice_database, history: ?*const [16]u8) i32 {
+    const bytes = history orelse return CdcResult.argument.code();
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+    if (db_handle.db.failed) return CdcResult.io.code();
+    if (db_handle.db.read_only) return CdcResult.read_only.code();
+    if (db_handle.db.hasActiveWriter()) return CdcResult.busy.code();
+
+    db_handle.db.enrollChangefeedCdc(bytes.*) catch |err| switch (err) {
+        error.HistoryGap => return CdcResult.gap.code(),
+        error.TrackingUnavailable => return CdcResult.unenrolled.code(),
+        error.AnchorMismatch => return CdcResult.mismatch.code(),
+        error.OutOfMemory => return CdcResult.memory.code(),
+        error.InvalidRecord => return CdcResult.corrupt.code(),
+        else => |e| return mapDatabaseErrorCdc(e).code(),
+    };
+    return CdcResult.ok.code();
+}
+
+/// Report the bridge's view of this history: retention policy, whether
+/// boundary tracking and anchors are enrolled, whether the retained history
+/// is certified whole, the logical floor, the oldest event held, the last
+/// sequence assigned, and the durable history identity.
+///
+/// A status may describe a database that is off or unenrolled; that is a
+/// useful answer, not a failure.
+pub export fn lattice_cdc_status_v1(db: ?*lattice_database, status: ?*[56]u8) i32 {
+    const out = status orelse return CdcResult.argument.code();
+    @memset(out, 0);
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+    if (db_handle.db.failed) return CdcResult.io.code();
+
+    const store = db_handle.db;
+    const stored_status = store.changefeedStatus() catch |err| return mapDatabaseErrorCdc(err).code();
+    out[0] = stored_status.retention.mode();
+    std.mem.writeInt(u64, out[8..16], stored_status.retention.value(), .little);
+
+    const trees = store.streamTreesForStatus() orelse {
+        // No stream trees: the changefeed has never existed here, so the
+        // answer is the unenrolled, empty one rather than a failure.
+        std.mem.writeInt(u64, out[16..24], 1, .little);
+        return CdcResult.ok.code();
+    };
+
+    const tracking = changefeed_mod.transactionFloor(trees) catch return CdcResult.corrupt.code();
+    const anchors = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
+    const low = changefeed_mod.floor(trees) catch return CdcResult.corrupt.code();
+
+    out[1] = if (tracking != null) 1 else 0;
+    out[2] = if (anchors) 1 else 0;
+    // The whole-floor certificate: the certified transaction start is exactly
+    // the floor, so the retained history is whole from there.
+    out[3] = if (tracking != null and tracking.? == low) 1 else 0;
+    std.mem.writeInt(u64, out[16..24], low, .little);
+    std.mem.writeInt(u64, out[24..32], stored_status.oldest_sequence orelse 0, .little);
+    std.mem.writeInt(u64, out[32..40], stored_status.last_sequence, .little);
+    if (store.changefeedHistory() catch null) |history| {
+        @memcpy(out[40..56], &history);
+    }
+    return CdcResult.ok.code();
+}
+
+/// The greatest retained anchor at or before `at_or_before` (UINT64_MAX for
+/// the latest). NONE when there is none.
+pub export fn lattice_cdc_anchor_v1(db: ?*lattice_database, at_or_before: u64, anchor: ?*[89]u8) i32 {
+    const out = anchor orelse return CdcResult.argument.code();
+    @memset(out, 0);
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+    if (db_handle.db.failed) return CdcResult.io.code();
+
+    const trees = db_handle.db.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
+    const enabled = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
+    if (!enabled) return CdcResult.unenrolled.code();
+
+    const found = changefeed_mod.anchorAtOrBefore(trees, at_or_before) catch |err| return mapChangefeedErrorCdc(err).code();
+    if (found) |a| {
+        a.encode(out);
+        return CdcResult.ok.code();
+    }
+    return CdcResult.none.code();
+}
+
+/// Audit the retained anchor chain. GAP when a cut is attributable to
+/// retention, CORRUPT otherwise.
+pub export fn lattice_cdc_audit_v1(db: ?*lattice_database) i32 {
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+    if (db_handle.db.failed) return CdcResult.io.code();
+
+    const trees = db_handle.db.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
+    const enabled = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
+    if (!enabled) return CdcResult.unenrolled.code();
+
+    const audit = changefeed_mod.anchorState(trees, global_allocator) catch |err| return mapChangefeedErrorCdc(err).code();
+    if (audit.intact) return CdcResult.ok.code();
+
+    // An unanchored prefix is a cut when the floor has moved past sequence 1:
+    // retention trimmed into a transaction and what remains is a tail, not
+    // corruption. Anything else is a broken chain.
+    if (audit.reason) |reason| {
+        if (std.mem.eql(u8, reason, "unanchored prefix") or std.mem.eql(u8, reason, "no anchor")) {
+            const low = changefeed_mod.floor(trees) catch return CdcResult.corrupt.code();
+            if (low > 1) return CdcResult.gap.code();
+        }
+    }
+    return CdcResult.corrupt.code();
+}
+
+/// Verify a caller's token against this history: identity, enrollment,
+/// retention, position, and the exact stored anchor recomputed from stored
+/// events. Never accepts a predecessor-only lookup.
+pub export fn lattice_cdc_verify_v1(db: ?*lattice_database, token: ?*const [106]u8) i32 {
+    const bytes = token orelse return CdcResult.argument.code();
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+    if (db_handle.db.failed) return CdcResult.io.code();
+
+    const trees = db_handle.db.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
+    const anchors = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
+    const retention_on = db_handle.db.changefeedRetentionOn();
+
+    const history = db_handle.db.changefeedHistory() catch |err| switch (err) {
+        error.InvalidRecord => return CdcResult.corrupt.code(),
+        else => return CdcResult.protocol.code(),
+    } orelse return CdcResult.unenrolled.code();
+
+    _ = cdc_wire.verifyToken(
+        trees,
+        global_allocator,
+        bytes,
+        history,
+        anchors,
+        retention_on,
+        cdc_quota_bytes,
+    ) catch |err| return mapWireError(err).code();
+
+    // A verified boundary is not proof that a batch follows it: origin on an
+    // empty enrolled history verifies, and reads EMPTY there.
+    const last = changefeed_mod.lastSequence(trees) catch return CdcResult.corrupt.code();
+    if (last == 0) return CdcResult.empty.code();
+    return CdcResult.ok.code();
+}
+
+/// Read one complete committed transaction after the verified boundary,
+/// preceded by its anchor. EMPTY only at a validated tail; SIZE rather than
+/// a truncated batch when the transaction does not fit.
+pub export fn lattice_cdc_read_v1(
+    db: ?*lattice_database,
+    token: ?*const [106]u8,
+    max_events: u64,
+    dst: ?[*]u8,
+    capacity: u64,
+    used: ?*u64,
+) i32 {
+    const bytes = token orelse return CdcResult.argument.code();
+    if (used) |out| out.* = 0;
+    // The limits are part of the contract and are checked first: a read never
+    // truncates at either an event or a byte limit.
+    if (max_events < cdc_wire.MAX_EVENTS_MIN or max_events > cdc_wire.MAX_EVENTS_MAX) {
+        return CdcResult.size.code();
+    }
+    if (capacity < cdc_wire.CAPACITY_MIN or capacity > cdc_wire.CAPACITY_MAX) {
+        return CdcResult.size.code();
+    }
+    const out = dst orelse return CdcResult.argument.code();
+
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+    if (db_handle.db.failed) return CdcResult.io.code();
+
+    const trees = db_handle.db.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
+    const anchors = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
+    const retention_on = db_handle.db.changefeedRetentionOn();
+
+    const history = db_handle.db.changefeedHistory() catch |err| switch (err) {
+        error.InvalidRecord => return CdcResult.corrupt.code(),
+        else => return CdcResult.protocol.code(),
+    } orelse return CdcResult.unenrolled.code();
+
+    // Verify and read in one critical section: the boundary is checked
+    // against the same committed trees the batch is then read from.
+    const boundary = cdc_wire.verifyToken(
+        trees,
+        global_allocator,
+        bytes,
+        history,
+        anchors,
+        retention_on,
+        cdc_quota_bytes,
+    ) catch |err| return mapWireError(err).code();
+
+    const buffer = out[0..@intCast(capacity)];
+    const batch = cdc_wire.readBoundedBatch(
+        global_allocator,
+        trees,
+        db_handle.db.changefeedResolverForCdc(),
+        buffer,
+        boundary.start,
+        @intCast(max_events),
+        cdc_quota_bytes,
+    ) catch |err| return mapWireError(err).code();
+
+    if (used) |out_used| out_used.* = batch.used;
+    return CdcResult.ok.code();
+}
+
+/// Apply the retention policy in full now and report how many events went.
+/// Delegates to `lattice_changefeed_trim`'s existing storage behavior, so
+/// the two cannot disagree about what trimming means.
+pub export fn lattice_cdc_trim_v1(db: ?*lattice_database, removed: ?*u64) i32 {
+    if (removed) |out| out.* = 0;
+    const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
+    defer releaseDb(db_handle);
+
+    db_handle.mutex.lock();
+    defer db_handle.mutex.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
+
+    const dropped = db_handle.db.trimChangefeed() catch |err| return mapDatabaseErrorCdc(err).code();
+    if (removed) |out| out.* = dropped;
+    return CdcResult.ok.code();
 }
 
 pub export fn lattice_stream_set_offset(

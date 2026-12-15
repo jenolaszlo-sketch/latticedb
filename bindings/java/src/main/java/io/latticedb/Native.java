@@ -169,6 +169,61 @@ final class Native {
 
     static native long changefeedTrim(long db);
 
+    /* ------------------------------------------------------------------ */
+    /* The versioned CDC bridge                                            */
+    /* ------------------------------------------------------------------ */
+
+    /* Complete committed transactions with an independently verifiable
+     * boundary. Every output is a caller-owned buffer of the exact size the C
+     * ABI names, and the result code is returned rather than thrown so a
+     * caller can tell EMPTY and NONE, which are ordinary outcomes, from a
+     * failure. The codes are their own domain, separate from ErrorCode. */
+
+    /** Writes the v1 capability bits into bits_out[0] and the 32-byte build
+     * identity into build_id. Returns 0 OK. Probe this before any other bridge
+     * call: a library without the extension reports fewer than all seven bits
+     * and must not be used at all. */
+    static native int cdcInfo(long[] bits_out, byte[] build_id);
+
+    /** Enrolls this database: assign its durable 16-byte history identity, then
+     * enable boundary tracking and anchors. Returns 0 OK, and -5 GAP when a
+     * retained prefix may begin mid-transaction and must be reconciled from a
+     * trusted snapshot instead. */
+    static native int cdcEnroll(long db, byte[] history);
+
+    /** Writes the bridge's 56-byte view of this history into status. Returns
+     * 0 OK; a database that is off or unenrolled is described, not failed. */
+    static native int cdcStatus(long db, byte[] status);
+
+    /** Writes the 89-byte anchor record into anchor. Returns 0 OK, 2 NONE when
+     * there is none, and -5 GAP when the position is below the retained
+     * floor. */
+    static native int cdcAnchor(long db, long atOrBefore, byte[] anchor);
+
+    /** Audits the retained anchor chain: coverage, predecessor links, event
+     * recomputation, genesis, and any unanchored prefix. Returns 0 OK, -5 GAP
+     * when a cut is attributable to retention, -11 CORRUPT otherwise. */
+    static native int cdcAudit(long db);
+
+    /** Verifies a 106-byte token against this history and reads nothing.
+     * Returns 0 OK, 1 EMPTY when the boundary verifies but no transaction
+     * follows it, or the negative code for what the check found: identity,
+     * enrollment, retention or position. */
+    static native int cdcVerify(long db, byte[] token);
+
+    /** Reads one complete committed transaction into dst, preceded by its
+     * 89-byte anchor, and writes the exact byte count into used[0]. maxEvents
+     * must be 1..65536 and capacity 128..67108864. Returns 0 OK, 1 EMPTY only
+     * at a validated tail, and -7 SIZE when the transaction does not fit, or a
+     * bound is outside its range, with the cursor unchanged. */
+    static native int cdcRead(long db, byte[] token, long maxEvents, byte[] dst,
+                              long capacity, long[] used);
+
+    /** Applies the retention policy in full now and writes how many events
+     * went into removed[0]. Returns 0 OK, and -12 BUSY while a write
+     * transaction is open. */
+    static native int cdcTrim(long db, long[] removed);
+
     /* Query engine */
     static native long queryPrepare(long db, String cypher);
 

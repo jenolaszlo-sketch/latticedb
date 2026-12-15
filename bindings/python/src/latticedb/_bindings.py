@@ -13,6 +13,7 @@ from ctypes import (
     POINTER,
     Structure,
     Union,
+    byref,
     c_bool,
     c_char,
     c_char_p,
@@ -27,7 +28,7 @@ from ctypes import (
     c_void_p,
 )
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 def _get_lib_name() -> str:
@@ -290,6 +291,245 @@ class LatticeChangesTrimmedError(LatticeNotFoundError):
     """
 
     pass
+
+
+# ---------------------------------------------------------------------------
+# The versioned CDC bridge: lattice_cdc_*_v1.
+#
+# The bridge reports what it learned about the change feed through its own
+# result-code domain, separate from lattice_error. EMPTY and NONE are ordinary
+# outcomes of a read and an anchor lookup rather than failures, so the check
+# below accepts them and the wrappers hand them back as data; every other code
+# has an exception class of its own, and no two codes share one.
+# ---------------------------------------------------------------------------
+
+# The result codes, as include/lattice.h documents them.
+CDC_OK = 0
+CDC_EMPTY = 1
+CDC_NONE = 2
+CDC_ARGUMENT = -1
+CDC_UNSUPPORTED = -2
+CDC_DISABLED = -3
+CDC_UNENROLLED = -4
+CDC_GAP = -5
+CDC_POSITION = -6
+CDC_SIZE = -7
+CDC_MISSING_ANCHOR = -8
+CDC_MISMATCH = -9
+CDC_HISTORY = -10
+CDC_CORRUPT = -11
+CDC_BUSY = -12
+CDC_READ_ONLY = -13
+CDC_IO = -14
+CDC_MEMORY = -15
+CDC_PROTOCOL = -16
+
+_CDC_RESULT_NAMES = {
+    CDC_OK: "OK",
+    CDC_EMPTY: "EMPTY",
+    CDC_NONE: "NONE",
+    CDC_ARGUMENT: "ARGUMENT",
+    CDC_UNSUPPORTED: "UNSUPPORTED",
+    CDC_DISABLED: "DISABLED",
+    CDC_UNENROLLED: "UNENROLLED",
+    CDC_GAP: "GAP",
+    CDC_POSITION: "POSITION",
+    CDC_SIZE: "SIZE",
+    CDC_MISSING_ANCHOR: "MISSING_ANCHOR",
+    CDC_MISMATCH: "MISMATCH",
+    CDC_HISTORY: "HISTORY",
+    CDC_CORRUPT: "CORRUPT",
+    CDC_BUSY: "BUSY",
+    CDC_READ_ONLY: "READ_ONLY",
+    CDC_IO: "IO",
+    CDC_MEMORY: "MEMORY",
+    CDC_PROTOCOL: "PROTOCOL",
+}
+
+# Bits 0..6 of lattice_cdc_info_v1's capability word, the v1 set. High bits are
+# reserved and never set by a conforming implementation.
+CDC_CAP_ENROLLMENT_AND_IDENTITY = 1 << 0
+CDC_CAP_STATUS = 1 << 1
+CDC_CAP_ANCHOR_LOOKUP = 1 << 2
+CDC_CAP_AUDIT_AND_VERIFY = 1 << 3
+CDC_CAP_VERIFIED_READ = 1 << 4
+CDC_CAP_TRIM = 1 << 5
+CDC_CAP_ANCHOR_DIGEST_V2 = 1 << 6
+CDC_CAP_ALL_V1 = (1 << 7) - 1
+
+# lattice_cdc_status_v1's retention mode byte.
+CDC_RETENTION_MODE_ALL = 1
+CDC_RETENTION_MODE_LAST = 2
+CDC_RETENTION_MODE_AGE = 3
+CDC_RETENTION_MODE_OFF = 4
+
+# Byte 16 of a CDC token: what the 89 anchor bytes that follow it mean.
+CDC_TOKEN_KIND_ORIGIN = 0
+CDC_TOKEN_KIND_EXACT_ANCHOR = 1
+
+# Wire sizes the C ABI fixes, in bytes.
+CDC_HISTORY_SIZE = 16
+CDC_BUILD_ID_SIZE = 32
+CDC_STATUS_SIZE = 56
+CDC_ANCHOR_SIZE = 89
+CDC_TOKEN_SIZE = 106
+
+# lattice_cdc_read_v1's documented bounds. The binding refuses to allocate
+# beyond them rather than hand the C call a buffer it would never fill.
+CDC_MAX_EVENTS_MIN = 1
+CDC_MAX_EVENTS_MAX = 65536
+CDC_CAPACITY_MIN = 128
+CDC_CAPACITY_MAX = 67108864
+
+
+class LatticeCdcError(LatticeError):
+    """A CDC bridge call reported a result code other than OK, EMPTY or NONE.
+
+    The bridge's codes are its own domain, not ``lattice_error``: a CDC call
+    reports what it learned about the change feed. The code is preserved on
+    :attr:`LatticeError.code` and names the class it was raised as.
+    """
+
+
+class LatticeCdcArgumentError(LatticeCdcError):
+    """CDC -1 ARGUMENT: a parameter was outside what the call accepts."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_ARGUMENT)
+
+
+class LatticeCdcUnsupportedError(LatticeCdcError):
+    """CDC -2 UNSUPPORTED: the build does not do what the call asks."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_UNSUPPORTED)
+
+
+class LatticeCdcDisabledError(LatticeCdcError):
+    """CDC -3 DISABLED: the changefeed's retention policy is off."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_DISABLED)
+
+
+class LatticeCdcUnenrolledError(LatticeCdcError):
+    """CDC -4 UNENROLLED: the database has no CDC history identity yet."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_UNENROLLED)
+
+
+class LatticeCdcGapError(LatticeCdcError):
+    """CDC -5 GAP: retained history does not cover the position, or a cut is
+    attributable to retention and must be reconciled from a trusted snapshot.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_GAP)
+
+
+class LatticeCdcPositionError(LatticeCdcError):
+    """CDC -6 POSITION: the position asked about is not a usable boundary."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_POSITION)
+
+
+class LatticeCdcSizeError(LatticeCdcError):
+    """CDC -7 SIZE: the transaction does not fit the buffer given. The cursor
+    is unchanged; nothing was truncated.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_SIZE)
+
+
+class LatticeCdcMissingAnchorError(LatticeCdcError):
+    """CDC -8 MISSING ANCHOR: the anchor the position names is gone."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_MISSING_ANCHOR)
+
+
+class LatticeCdcMismatchError(LatticeCdcError):
+    """CDC -9 MISMATCH: the token does not match this history, or a nonzero
+    position is not the stored anchor, recomputed from stored events.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_MISMATCH)
+
+
+class LatticeCdcHistoryError(LatticeCdcError):
+    """CDC -10 HISTORY: the identity does not belong to this history."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_HISTORY)
+
+
+class LatticeCdcCorruptError(LatticeCdcError):
+    """CDC -11 CORRUPT: the retained anchor chain does not verify."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_CORRUPT)
+
+
+class LatticeCdcBusyError(LatticeCdcError):
+    """CDC -12 BUSY: another write transaction holds the database."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_BUSY)
+
+
+class LatticeCdcReadOnlyError(LatticeCdcError):
+    """CDC -13 READ ONLY: the database is open read-only and cannot change."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_READ_ONLY)
+
+
+class LatticeCdcIoError(LatticeCdcError):
+    """CDC -14 IO: storage failed underneath the bridge."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_IO)
+
+
+class LatticeCdcMemoryError(LatticeCdcError):
+    """CDC -15 MEMORY: the engine could not allocate for the call."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_MEMORY)
+
+
+class LatticeCdcProtocolError(LatticeCdcError):
+    """CDC -16 PROTOCOL: the result is unknown or impossible, so the call
+    failed closed rather than guess.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, CDC_PROTOCOL)
+
+
+# Map each result code to the one exception class that reports it.
+_CDC_ERROR_MAP = {
+    CDC_ARGUMENT: LatticeCdcArgumentError,
+    CDC_UNSUPPORTED: LatticeCdcUnsupportedError,
+    CDC_DISABLED: LatticeCdcDisabledError,
+    CDC_UNENROLLED: LatticeCdcUnenrolledError,
+    CDC_GAP: LatticeCdcGapError,
+    CDC_POSITION: LatticeCdcPositionError,
+    CDC_SIZE: LatticeCdcSizeError,
+    CDC_MISSING_ANCHOR: LatticeCdcMissingAnchorError,
+    CDC_MISMATCH: LatticeCdcMismatchError,
+    CDC_HISTORY: LatticeCdcHistoryError,
+    CDC_CORRUPT: LatticeCdcCorruptError,
+    CDC_BUSY: LatticeCdcBusyError,
+    CDC_READ_ONLY: LatticeCdcReadOnlyError,
+    CDC_IO: LatticeCdcIoError,
+    CDC_MEMORY: LatticeCdcMemoryError,
+    CDC_PROTOCOL: LatticeCdcProtocolError,
+}
 
 
 class LatticeQueryError(LatticeError):
@@ -566,6 +806,15 @@ LatticeEmbeddingClient = c_void_p
 LatticeNodeId = c_uint64
 LatticeEdgeId = c_uint64
 
+# Caller-owned CDC wire buffers, sized exactly as the C ABI fixes them. Each
+# one is a plain byte array: nothing in the bridge hands out a pointer, so
+# there is nothing to free and no NUL terminator to strip.
+CdcBuildId = c_ubyte * CDC_BUILD_ID_SIZE
+CdcStatusBuffer = c_ubyte * CDC_STATUS_SIZE
+CdcAnchorRecord = c_ubyte * CDC_ANCHOR_SIZE
+CdcTokenBuffer = c_ubyte * CDC_TOKEN_SIZE
+CdcHistoryId = c_ubyte * CDC_HISTORY_SIZE
+
 
 class EmbeddingConfig(Structure):
     _fields_ = [
@@ -603,6 +852,17 @@ class LatticeLib:
         self._has_deserialize_borrowed_v5 = hasattr(self._lib, "lattice_deserialize_borrowed_v5")
         self._has_checkpoint = hasattr(self._lib, "lattice_checkpoint")
         self._has_set_auto_checkpoint = hasattr(self._lib, "lattice_set_auto_checkpoint")
+        # The versioned CDC bridge. Probe lattice_cdc_info_v1 before any other
+        # CDC call: a library without the extension reports fewer than all
+        # seven capability bits and must not be used at all.
+        self._has_cdc_info_v1 = hasattr(self._lib, "lattice_cdc_info_v1")
+        self._has_cdc_enroll_v1 = hasattr(self._lib, "lattice_cdc_enroll_v1")
+        self._has_cdc_status_v1 = hasattr(self._lib, "lattice_cdc_status_v1")
+        self._has_cdc_anchor_v1 = hasattr(self._lib, "lattice_cdc_anchor_v1")
+        self._has_cdc_audit_v1 = hasattr(self._lib, "lattice_cdc_audit_v1")
+        self._has_cdc_verify_v1 = hasattr(self._lib, "lattice_cdc_verify_v1")
+        self._has_cdc_read_v1 = hasattr(self._lib, "lattice_cdc_read_v1")
+        self._has_cdc_trim_v1 = hasattr(self._lib, "lattice_cdc_trim_v1")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -658,6 +918,66 @@ class LatticeLib:
             self._lib.lattice_changefeed_status.restype = c_int
             self._lib.lattice_changefeed_trim.argtypes = [LatticeDatabase, POINTER(c_uint64)]
             self._lib.lattice_changefeed_trim.restype = c_int
+
+        # The versioned CDC bridge. Every output is a caller-owned buffer of
+        # the exact size the C ABI names; nothing is retained after the call.
+        if self._has_cdc_info_v1:
+            self._lib.lattice_cdc_info_v1.argtypes = [
+                POINTER(c_uint64),
+                POINTER(c_ubyte),
+            ]
+            self._lib.lattice_cdc_info_v1.restype = c_int
+
+        if self._has_cdc_enroll_v1:
+            self._lib.lattice_cdc_enroll_v1.argtypes = [
+                LatticeDatabase,
+                POINTER(c_ubyte),
+            ]
+            self._lib.lattice_cdc_enroll_v1.restype = c_int
+
+        if self._has_cdc_status_v1:
+            self._lib.lattice_cdc_status_v1.argtypes = [
+                LatticeDatabase,
+                POINTER(c_ubyte),
+            ]
+            self._lib.lattice_cdc_status_v1.restype = c_int
+
+        if self._has_cdc_anchor_v1:
+            self._lib.lattice_cdc_anchor_v1.argtypes = [
+                LatticeDatabase,
+                c_uint64,
+                POINTER(c_ubyte),
+            ]
+            self._lib.lattice_cdc_anchor_v1.restype = c_int
+
+        if self._has_cdc_audit_v1:
+            self._lib.lattice_cdc_audit_v1.argtypes = [LatticeDatabase]
+            self._lib.lattice_cdc_audit_v1.restype = c_int
+
+        if self._has_cdc_verify_v1:
+            self._lib.lattice_cdc_verify_v1.argtypes = [
+                LatticeDatabase,
+                POINTER(c_ubyte),
+            ]
+            self._lib.lattice_cdc_verify_v1.restype = c_int
+
+        if self._has_cdc_read_v1:
+            self._lib.lattice_cdc_read_v1.argtypes = [
+                LatticeDatabase,
+                POINTER(c_ubyte),
+                c_uint64,
+                POINTER(c_ubyte),
+                c_uint64,
+                POINTER(c_uint64),
+            ]
+            self._lib.lattice_cdc_read_v1.restype = c_int
+
+        if self._has_cdc_trim_v1:
+            self._lib.lattice_cdc_trim_v1.argtypes = [
+                LatticeDatabase,
+                POINTER(c_uint64),
+            ]
+            self._lib.lattice_cdc_trim_v1.restype = c_int
 
         if self._has_serialize:
             self._lib.lattice_serialize.argtypes = [
@@ -1568,6 +1888,350 @@ def check_query_error(code: int, query_ptr: Any) -> None:
         )
 
     check_error(code)
+
+
+# ---------------------------------------------------------------------------
+# The versioned CDC bridge: check helper, wire record types and the eight
+# thin wrappers over lattice_cdc_*_v1.
+#
+# Every buffer is allocated here, sized exactly as the C ABI names it, and
+# dropped when the wrapper returns: the bridge writes into caller-owned memory
+# and retains nothing, so a caller of these wrappers frees nothing.
+# ---------------------------------------------------------------------------
+
+
+def cdc_result_name(code: int) -> str:
+    """Return the name the C header gives a CDC result code."""
+    return _CDC_RESULT_NAMES.get(code, f"UNKNOWN({code})")
+
+
+def check_cdc_result(code: int, what: str = "a CDC bridge call") -> int:
+    """Check a CDC result code and return it unless it reports a failure.
+
+    OK, EMPTY and NONE pass through: EMPTY is a read that found no complete
+    committed transaction, and NONE is an anchor lookup that found no anchor.
+    Every other code raises the one exception class mapped to it, so no two
+    codes are collapsed into one.
+
+    Args:
+        code: The result code a lattice_cdc_*_v1 call returned.
+        what: What the call does, for the message.
+
+    Returns:
+        The code unchanged, so a caller can branch on EMPTY or NONE.
+
+    Raises:
+        LatticeCdcError: The subclass for the code reported, with
+            :attr:`LatticeError.code` set to it.
+    """
+    if code in (CDC_OK, CDC_EMPTY, CDC_NONE):
+        return code
+
+    exc_class = _CDC_ERROR_MAP.get(code)
+    name = cdc_result_name(code)
+    if exc_class is None:
+        # Not a code the header defines. Fail closed with the domain's base,
+        # which keeps the number rather than guessing PROTOCOL.
+        raise LatticeCdcError(f"{what} reported unknown CDC result {name}", code)
+    raise exc_class(f"{what} reported {name}")
+
+
+def _cdc_require(lib: "LatticeLib", flag: str, what: str) -> None:
+    """Raise LatticeUnsupportedError when the library lacks a CDC entry point."""
+    if not getattr(lib, flag, False):
+        raise LatticeUnsupportedError(
+            f"the native library is too old for the CDC bridge: {what}",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+
+
+def _cdc_u64(buf: Any, offset: int) -> int:
+    """Read a little-endian u64 out of a CDC wire buffer, exactly.
+
+    A Python int holds every u64, so a 64-bit field is never routed through a
+    float and never loses its high bits.
+    """
+    return int.from_bytes(bytes(buf[offset : offset + 8]), "little")
+
+
+def _cdc_fixed(value: Any, size: int, what: str) -> bytes:
+    """Return ``size`` bytes of a bytes-like ``value``, or raise.
+
+    The C ABI names the size of each byte array, so a caller cannot hand in a
+    shorter or longer one: the call has no length parameter, and anything but
+    the exact size would read or write past the buffer.
+    """
+    if isinstance(value, bytes):
+        raw = value
+    elif isinstance(value, (bytearray, memoryview)):
+        raw = bytes(value)
+    else:
+        raise TypeError(f"{what} must be bytes of exactly {size} bytes, not {type(value).__name__}")
+    if len(raw) != size:
+        raise ValueError(f"{what} must be exactly {size} bytes, not {len(raw)}")
+    return raw
+
+
+def _cdc_count(value: Any, what: str) -> int:
+    """Check a 64-bit count or capacity a caller passes as a Python int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{what} must be an integer, not {type(value).__name__}")
+    if not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"{what} does not fit in an unsigned 64-bit value")
+    # The int() is what makes the declared return type honest: isinstance
+    # narrows to int, but the checker sees the original Any.
+    return int(value)
+
+
+class CdcStatus:
+    """The bridge's 56-byte status record, decoded.
+
+    ``lattice_cdc_status_v1`` describes a database that is off or unenrolled
+    rather than failing it, so an unenrolled history reads as a zero identity
+    and no exception is raised.
+    """
+
+    def __init__(self, raw: Any) -> None:
+        #: Retention mode: 1 all, 2 last, 3 age, 4 off.
+        self.retention_mode: int = raw[0]
+        #: Whether boundary tracking is enrolled.
+        self.boundary_tracking: bool = bool(raw[1])
+        #: Whether anchors are enrolled.
+        self.anchors: bool = bool(raw[2])
+        #: Whether retained history is certified whole from the floor.
+        self.certified_whole: bool = bool(raw[3])
+        #: Retention value: the events, or the milliseconds, that mode keeps.
+        self.retention_value: int = _cdc_u64(raw, 8)
+        #: Logical floor of the retained history.
+        self.floor: int = _cdc_u64(raw, 16)
+        #: Oldest event held, or 0.
+        self.oldest_event: int = _cdc_u64(raw, 24)
+        #: Last sequence assigned, or 0.
+        self.last_sequence: int = _cdc_u64(raw, 32)
+        #: The 16-byte history identity, or zeros when unenrolled.
+        self.identity: bytes = bytes(raw[40:56])
+
+
+class CdcRead:
+    """What ``lattice_cdc_read_v1`` wrote into its buffer.
+
+    ``code`` is :data:`CDC_OK` when one complete committed transaction follows
+    the anchor, and :data:`CDC_EMPTY` at a validated tail. On any result other
+    than OK the library consumes no output, so ``anchor``, ``events`` and
+    ``used`` are empty and zero.
+    """
+
+    def __init__(self, code: int, anchor: bytes, events: bytes, used: int) -> None:
+        self.code = code
+        self.anchor = anchor
+        self.events = events
+        self.used = used
+
+    @property
+    def empty(self) -> bool:
+        """Whether the read found no complete committed transaction."""
+        return self.code == CDC_EMPTY
+
+
+def cdc_origin_token(history: Any) -> bytes:
+    """Build a 106-byte origin token from a 16-byte history identity.
+
+    Kind 0 with 89 zero bytes: read from the beginning of retained history.
+    """
+    return _cdc_fixed(history, CDC_HISTORY_SIZE, "history identity") + bytes(
+        [CDC_TOKEN_KIND_ORIGIN]
+    ) + bytes(CDC_ANCHOR_SIZE)
+
+
+def cdc_anchor_token(history: Any, anchor: Any) -> bytes:
+    """Build a 106-byte exact-anchor token from an identity and an anchor.
+
+    ``anchor`` must be the 89-byte record ``lattice_cdc_anchor_v1`` returned:
+    a token is checked against the stored anchor exactly, its range and all 89
+    bytes, and a predecessor-only lookup is never accepted.
+    """
+    return (
+        _cdc_fixed(history, CDC_HISTORY_SIZE, "history identity")
+        + bytes([CDC_TOKEN_KIND_EXACT_ANCHOR])
+        + _cdc_fixed(anchor, CDC_ANCHOR_SIZE, "anchor")
+    )
+
+
+def cdc_info() -> Tuple[int, bytes]:
+    """Probe the versioned CDC bridge: ``lattice_cdc_info_v1``.
+
+    Returns the v1 capability bits and the SHA-256 of the archived build-input
+    manifest this library was built from, as 32 raw bytes. Probe this before
+    any other CDC call: a library without the extension reports fewer than all
+    seven bits (:data:`CDC_CAP_ALL_V1`) and must not be used at all.
+
+    Result codes: 0 OK. The call reports no failure, so the only thing this
+    raises for its own sake is :class:`LatticeUnsupportedError` when the
+    library has no such entry point.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_info_v1", "lattice_cdc_info_v1")
+    bits = c_uint64()
+    build_id = CdcBuildId()
+    code = lib._lib.lattice_cdc_info_v1(byref(bits), build_id)
+    check_cdc_result(code, "lattice_cdc_info_v1")
+    return bits.value, bytes(build_id)
+
+
+def cdc_enroll(db: Any, history: Any) -> None:
+    """Enroll this database for the CDC bridge: ``lattice_cdc_enroll_v1``.
+
+    ``history`` is the 16-byte identity the database keeps durably. It is what
+    an anchor means across a reopen, a restore or a clone, and what a caller's
+    token must match. The same completed identity is idempotent; a foreign one
+    is refused rather than replaced.
+
+    Result codes: 0 OK, and -5 GAP when a retained prefix may begin
+    mid-transaction, which must be reconciled from a trusted snapshot instead.
+    A database that is not writable is -13 READ_ONLY, one that is not quiescent
+    is -12 BUSY, and one already enrolled with a foreign identity is -9
+    MISMATCH: refused rather than replaced.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_enroll_v1", "lattice_cdc_enroll_v1")
+    record = CdcHistoryId.from_buffer_copy(
+        _cdc_fixed(history, CDC_HISTORY_SIZE, "history identity")
+    )
+    code = lib._lib.lattice_cdc_enroll_v1(db, record)
+    check_cdc_result(code, "lattice_cdc_enroll_v1")
+
+
+def cdc_status(db: Any) -> CdcStatus:
+    """Report the bridge's view of this history: ``lattice_cdc_status_v1``.
+
+    Result codes: 0 OK. A database that is off or unenrolled is described, not
+    failed, so there is nothing here to raise.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_status_v1", "lattice_cdc_status_v1")
+    status = CdcStatusBuffer()
+    code = lib._lib.lattice_cdc_status_v1(db, status)
+    check_cdc_result(code, "lattice_cdc_status_v1")
+    return CdcStatus(status)
+
+
+def cdc_anchor(db: Any, at_or_before: int) -> Optional[bytes]:
+    """Copy the greatest retained anchor at or before a position:
+    ``lattice_cdc_anchor_v1``.
+
+    ``at_or_before`` is a position, or ``2**64 - 1`` for the latest. The
+    89-byte v2 record is returned, or None when there is none.
+
+    Result codes: 0 OK, 2 NONE (no anchor at or before the position), -5 GAP
+    when the position is below the retained floor, and -4 UNENROLLED when the
+    history has no boundary tracking or anchors yet.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_anchor_v1", "lattice_cdc_anchor_v1")
+    position = _cdc_count(at_or_before, "at_or_before")
+    anchor = CdcAnchorRecord()
+    code = lib._lib.lattice_cdc_anchor_v1(db, position, anchor)
+    check_cdc_result(code, "lattice_cdc_anchor_v1")
+    if code == CDC_NONE:
+        return None
+    return bytes(anchor)
+
+
+def cdc_audit(db: Any) -> None:
+    """Audit the retained anchor chain: ``lattice_cdc_audit_v1``.
+
+    Diagnostic and O(retained history): coverage, predecessor links, event
+    recomputation, genesis and any unanchored prefix. Never call it per poll.
+
+    Result codes: 0 OK, -5 GAP when a cut is attributable to retention, -11
+    CORRUPT otherwise, and -4 UNENROLLED on a history without anchors.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_audit_v1", "lattice_cdc_audit_v1")
+    code = lib._lib.lattice_cdc_audit_v1(db)
+    check_cdc_result(code, "lattice_cdc_audit_v1")
+
+
+def cdc_verify(db: Any, token: Any) -> None:
+    """Verify a caller's token against this history and read nothing:
+    ``lattice_cdc_verify_v1``.
+
+    ``token`` is the 106-byte boundary: a 16-byte history identity, one kind
+    byte (0 origin, 1 exact anchor) and the 89 anchor bytes. Identity,
+    enrollment, retention and position are all checked, and a nonzero position
+    must match the stored anchor exactly. UINT64_MAX is not a position; use
+    :func:`cdc_anchor` to obtain one.
+
+    Result codes: 0 OK; 1 EMPTY when the boundary verifies but no transaction
+    follows it, as an origin boundary on an empty enrolled history does; and
+    the negative code for whatever the check found: -4 UNENROLLED, -5 GAP,
+    -8 MISSING_ANCHOR, -9 MISMATCH and the rest.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_verify_v1", "lattice_cdc_verify_v1")
+    record = CdcTokenBuffer.from_buffer_copy(
+        _cdc_fixed(token, CDC_TOKEN_SIZE, "token")
+    )
+    code = lib._lib.lattice_cdc_verify_v1(db, record)
+    check_cdc_result(code, "lattice_cdc_verify_v1")
+
+
+def cdc_read(
+    db: Any, token: Any, max_events: int, capacity: int
+) -> CdcRead:
+    """Read one complete committed transaction after a verified boundary:
+    ``lattice_cdc_read_v1``.
+
+    ``dst`` is allocated here with exactly ``capacity`` bytes: the first 89 are
+    the anchor record, then the frames of exactly one committed transaction.
+    ``max_events`` must be 1..65536 and ``capacity`` 128..67108864, and outside
+    those bounds the call reports -7 SIZE, exactly as it does for a transaction
+    that does not fit. This refuses to allocate above the documented ceiling
+    rather than hand the C call a buffer it would never fill.
+
+    Result codes: 0 OK, 1 EMPTY (only at a validated tail), -7 SIZE, and the
+    codes :func:`cdc_verify` reports for the token.
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_read_v1", "lattice_cdc_read_v1")
+    record = CdcTokenBuffer.from_buffer_copy(
+        _cdc_fixed(token, CDC_TOKEN_SIZE, "token")
+    )
+    events = _cdc_count(max_events, "max_events")
+    room = _cdc_count(capacity, "capacity")
+    if room > CDC_CAPACITY_MAX:
+        raise ValueError(
+            f"capacity must be at most {CDC_CAPACITY_MAX} bytes, not {room}"
+        )
+    dst = (c_ubyte * room)()
+    used = c_uint64()
+    code = lib._lib.lattice_cdc_read_v1(db, record, events, dst, room, byref(used))
+    check_cdc_result(code, "lattice_cdc_read_v1")
+    if code != CDC_OK:
+        # Nothing was written, so the caller reads nothing.
+        return CdcRead(code, b"", b"", 0)
+    written = used.value
+    return CdcRead(
+        code, bytes(dst[:CDC_ANCHOR_SIZE]), bytes(dst[CDC_ANCHOR_SIZE:written]), written
+    )
+
+
+def cdc_trim(db: Any) -> int:
+    """Apply the retention policy in full now: ``lattice_cdc_trim_v1``.
+
+    Same storage behavior as ``lattice_changefeed_trim``. Returns the number of
+    events dropped.
+
+    Result codes: 0 OK, -12 BUSY while a write transaction is open, and the
+    codes for a history that is off ( -3 DISABLED) or unenrolled
+    (-4 UNENROLLED).
+    """
+    lib = get_lib()
+    _cdc_require(lib, "_has_cdc_trim_v1", "lattice_cdc_trim_v1")
+    removed = c_uint64()
+    code = lib._lib.lattice_cdc_trim_v1(db, byref(removed))
+    check_cdc_result(code, "lattice_cdc_trim_v1")
+    return removed.value
 
 
 def value_to_python(c_value: LatticeValue) -> Any:

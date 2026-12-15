@@ -13,6 +13,7 @@ const lcf_changefeed_symbols_test = @import("lcf_changefeed_symbols_test.zig");
 const lfmt_sealed_test = @import("lfmt_sealed_test.zig");
 const lfmt_checkpoint_crash_test = @import("lfmt_checkpoint_crash_test.zig");
 const lfmt_gate_crash_test = @import("lfmt_gate_crash_test.zig");
+const cdc_history_test = @import("cdc_history_test.zig");
 
 test {
     _ = crash_test;
@@ -25,4 +26,5 @@ test {
     _ = lfmt_sealed_test;
     _ = lfmt_checkpoint_crash_test;
     _ = lfmt_gate_crash_test;
+    _ = cdc_history_test;
 }
