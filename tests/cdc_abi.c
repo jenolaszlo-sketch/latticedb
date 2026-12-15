@@ -99,7 +99,9 @@ static void commit_nodes(lattice_database *db, int nodes, int labels, const char
     if (rc != LATTICE_OK) { fprintf(stderr, "begin failed: %d\n", (int)rc); exit(2); }
     lattice_node_id ids[8];
     for (int i = 0; i < nodes; i++) {
-        rc = lattice_node_create(txn, "N", &ids[i]);
+        /* A null label creates the node with no labels, which is one
+         * changefeed event; a label on create is a second event. */
+        rc = lattice_node_create(txn, NULL, &ids[i]);
         if (rc != LATTICE_OK) { fprintf(stderr, "node_create failed: %d\n", (int)rc); exit(2); }
     }
     for (int i = 0; i < labels; i++) {
@@ -347,21 +349,16 @@ static void test_enroll_and_identity(void) {
     make_token(wrong, NULL, token);
     check_eq(lattice_cdc_verify_v1(db, token), CDC_HISTORY, "a token naming another history is rejected");
 
-    uint8_t buffer[cdc_capacity_max()];
-    (void)buffer;
+    static uint8_t buffer[1 << 20];
     uint64_t used = 0;
     make_token(HISTORY, NULL, token);
-    int rc = lattice_cdc_read_v1(db, token, 65536, (uint8_t *)buffer, cdc_capacity_max(), &used);
+    int rc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &used);
     check_eq(rc, CDC_EMPTY, "an enrolled but empty history reads EMPTY");
     check_u64(used, 0, "an EMPTY read writes nothing");
 
     lattice_close(db);
     remove_file(path);
 }
-
-static size_t cdc_capacity_max_impl(void);
-static size_t cdc_capacity_max(void) { return cdc_capacity_max_impl(); }
-static size_t cdc_capacity_max_impl(void) { return 67108864u; }
 
 static void test_read_against_a_ledger(void) {
     const char *path = scratch_path("ledger");
@@ -560,7 +557,20 @@ static void test_anchor_and_verify(void) {
 static void test_audit_and_trim(void) {
     const char *path = scratch_path("audit");
     remove_file(path);
-    lattice_database *db = open_db(path);
+
+    /* Retention LAST 4: a trim keeps the last four of the six events. */
+    lattice_database *db = NULL;
+    lattice_open_options_v5 options;
+    memset(&options, 0, sizeof(options));
+    options.struct_size = sizeof(options);
+    options.create = true;
+    options.enable_wal = true;
+    options.cache_size_mb = 32;
+    options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_LAST;
+    options.changefeed_retention_value = 4;
+    lattice_error rc = lattice_open_v5(path, &options, &db);
+    if (rc != LATTICE_OK) { fprintf(stderr, "open failed: %d\n", (int)rc); exit(2); }
+
     uint8_t history[16];
     memcpy(history, HISTORY, 16);
     check_eq(lattice_cdc_enroll_v1(db, history), CDC_OK, "enrollment for the audit test succeeds");
@@ -570,10 +580,11 @@ static void test_audit_and_trim(void) {
     commit_nodes(db, 3, 0, NULL);
     check_eq(lattice_cdc_audit_v1(db), CDC_OK, "an intact chain audits OK");
 
-    /* Trim to keep the last two events: four of the six go. */
+    /* Keep the last four events: two of the six go, and the floor moves to
+     * sequence 3, inside the second transaction. */
     uint64_t removed = 0;
     check_eq(lattice_cdc_trim_v1(db, &removed), CDC_OK, "trim succeeds");
-    check_u64(removed, 4, "trim removed four events");
+    check_u64(removed, 2, "trim removed two events");
 
     uint8_t status[56];
     memset(status, 0, sizeof(status));

@@ -6150,21 +6150,25 @@ pub const Database = struct {
         return changefeed_mod.cdcHistory(trees);
     }
 
-    /// Enroll this database for the versioned CDC bridge: durable history
-    /// identity, boundary tracking and anchors, in that order, each synced
-    /// before the next can be observed.
+    /// Enroll this database for the versioned CDC bridge: boundary tracking,
+    /// anchors, then the durable history identity, each synced before the next
+    /// can be observed.
     ///
     /// The history identity is what makes an anchor meaningful across a
     /// reopen, a restore or a clone: it is the value a caller's token must
     /// match, and it is what lets a reader reject a different history
-    /// without comparing digests it cannot compute. Assigning it is
-    /// therefore the first act of enrollment, not an afterthought.
+    /// without comparing digests it cannot compute. It is stored last,
+    /// because the identity record is the commit point of enrollment: an
+    /// interrupt before it leaves a store with the flags but no identity, and
+    /// every later check refuses such an unenrolled store rather than
+    /// reading it, while a later enrollment completes it.
     ///
     /// Only a writable, quiescent, unenrolled database with no retained
-    /// events may enroll; `enableChangefeedAnchors` enforces the rest. A
-    /// second enrollment of the same completed identity is idempotent, and a
-    /// foreign identity is refused rather than replaced, because replacing
-    /// one would strand every anchor already written against it.
+    /// events may enroll; `enableAnchors` enforces the rest. A second
+    /// enrollment of the same completed identity — identity and both flags
+    /// — is idempotent. A foreign identity, or a stored identity without
+    /// both flags, is refused rather than replaced or resumed, because
+    /// replacing one would strand every anchor already written against it.
     pub fn enrollChangefeedCdc(self: *Self, history: [16]u8) (DatabaseError || changefeed_mod.Error)!void {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (self.failed) return DatabaseError.IoError;
@@ -6172,24 +6176,26 @@ pub const Database = struct {
         const zero = [_]u8{0} ** 16;
         if (std.mem.eql(u8, &history, &zero)) return changefeed_mod.Error.InvalidRecord;
 
-        const existing = try self.changefeedHistory();
-        if (existing) |current| {
-            // Idempotent only for the exact same completed identity.
-            if (std.mem.eql(u8, &current, &history)) return;
+        if (try self.changefeedHistory()) |current| {
+            if (!std.mem.eql(u8, &current, &history)) return changefeed_mod.Error.InvalidRecord;
+            // Idempotent only for the exact same completed identity: both
+            // enrollment flags must be set alongside it. A stored identity
+            // without them is an unenrolled history, which is refused, so an
+            // incomplete state is never accepted as enrolled.
+            const trees = try self.streamTreesForWrite();
+            const tracking = changefeed_mod.transactionFloor(trees) catch |err| return err;
+            const anchors = changefeed_mod.anchorsEnabled(trees) catch |err| return err;
+            if (tracking != null and anchors) return;
             return changefeed_mod.Error.InvalidRecord;
         }
 
         const trees = try self.streamTreesForWrite();
-        // Identity first: an enrollment that fails past this point leaves the
-        // history stored but unenrolled, which every later check refuses
-        // rather than reading.
-        changefeed_mod.setCdcHistory(trees, history) catch |err| return err;
-        errdefer {
-            trees.meta.delete(changefeed_mod.cdc_history_key) catch {};
-        }
-
+        // Flags first, identity last: the identity record commits the
+        // enrollment, so a failure before it leaves the store unenrolled —
+        // which every later check refuses — rather than half-enrolled.
         changefeed_mod.enableTransactionReads(trees) catch |err| return mapChangefeedError(err);
         changefeed_mod.enableAnchors(trees) catch |err| return err;
+        changefeed_mod.setCdcHistory(trees, history) catch |err| return err;
 
         try self.sync();
         self.page_manager.sync() catch return DatabaseError.IoError;

@@ -110,6 +110,9 @@ pub const QuotaAllocator = struct {
     live: usize = 0,
     /// Ceiling; 0 disables the accounting.
     ceiling: usize,
+    /// Set when a refusal came from the ceiling rather than the parent: the
+    /// caller reports that as a limit (SIZE), not as memory exhaustion.
+    overflowed: bool = false,
 
     pub fn init(parent: Allocator, ceiling: usize) QuotaAllocator {
         return .{ .parent = parent, .ceiling = ceiling };
@@ -145,7 +148,10 @@ pub const QuotaAllocator = struct {
     // `alloc(comptime T, n)`, and this layer must speak the raw vtable shape.
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_address: usize) ?[*]u8 {
         const self: *QuotaAllocator = @ptrCast(@alignCast(ctx));
-        if (!self.admit(len)) return null;
+        if (!self.admit(len)) {
+            self.overflowed = true;
+            return null;
+        }
         const memory = self.parent.vtable.alloc(self.parent.ptr, len, alignment, ret_address) orelse {
             self.release(len);
             return null;
@@ -161,6 +167,10 @@ pub const QuotaAllocator = struct {
             // The growth is admitted up front; if the parent then cannot grow
             // in place the reservation is rolled back.
             const before = self.live;
+            if (self.ceiling != 0 and self.live + grow > self.ceiling) {
+                self.overflowed = true;
+                return false;
+            }
             self.live += grow;
             if (!self.parent.vtable.resize(self.parent.ptr, memory, alignment, new_len, ret_address)) {
                 self.live = before;
@@ -179,6 +189,10 @@ pub const QuotaAllocator = struct {
         if (new_len > memory.len) {
             const grow = new_len - memory.len;
             const before = self.live;
+            if (self.ceiling != 0 and self.live + grow > self.ceiling) {
+                self.overflowed = true;
+                return null;
+            }
             self.live += grow;
             const moved = self.parent.vtable.remap(self.parent.ptr, memory, alignment, new_len, ret_address) orelse {
                 self.live = before;
@@ -521,10 +535,14 @@ pub fn verifyToken(
     }
 
     // The certificate is only as good as the events behind it: recompute the
-    // digest from the stored range.
+    // digest from the stored range. A refusal from the quota ceiling is a
+    // limit, not memory exhaustion.
     var quota_state = QuotaAllocator.init(allocator, quota);
     const quota_allocator = quota_state.allocator();
-    if (!(changefeed.verifyAnchorDigest(trees, quota_allocator, stored) catch return WireError.Corrupt)) {
+    if (!(changefeed.verifyAnchorDigest(trees, quota_allocator, stored) catch |err| switch (err) {
+        error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
+        else => return WireError.Corrupt,
+    })) {
         return WireError.Mismatch;
     }
 
@@ -592,7 +610,7 @@ pub fn readBoundedBatch(
         changefeed.lastSequence(trees) catch return WireError.Corrupt,
         max_events,
     ) catch |err| switch (err) {
-        error.OutOfMemory => return WireError.OutOfMemory,
+        error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
         else => return WireError.Corrupt,
     };
     defer walk.deinit();
@@ -603,7 +621,7 @@ pub fn readBoundedBatch(
 
     while (true) {
         const next = walk.next() catch |err| switch (err) {
-            error.OutOfMemory => return WireError.OutOfMemory,
+            error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
             error.BatchTooLarge => return WireError.BatchLimit,
             else => return WireError.Corrupt,
         };
@@ -624,7 +642,7 @@ pub fn readBoundedBatch(
             .name => |name| name,
             .id => |id| blk: {
                 resolved = resolver.resolve(resolver.context, id) catch |err| switch (err) {
-                    error.OutOfMemory => return WireError.OutOfMemory,
+                    error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
                     else => return WireError.Corrupt,
                 };
                 break :blk resolved.?;
@@ -641,7 +659,7 @@ pub fn readBoundedBatch(
     // The anchor is derived from the transaction just read, so it is that
     // transaction's own certificate and cannot name a different range.
     const anchor = changefeed.anchorForRange(trees, quota_allocator, first, events) catch |err| switch (err) {
-        error.OutOfMemory => return WireError.OutOfMemory,
+        error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
         else => return WireError.Corrupt,
     };
 

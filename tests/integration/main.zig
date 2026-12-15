@@ -40,6 +40,7 @@ const lse_vector_filter_test = @import("lse_vector_filter_test.zig");
 const lcy_cypher_phase2_test = @import("lcy_cypher_phase2_test.zig");
 const lnp_null_property_test = @import("lnp_null_property_test.zig");
 const lbl_bulk_apply_test = @import("lbl_bulk_apply_test.zig");
+const cdc_bridge_test = @import("cdc_bridge_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -100,6 +101,9 @@ test {
     _ = lcy_cypher_phase2_test;
     // A null in a Cypher property map removes the property, never stores it
     _ = lnp_null_property_test;
+
+    // Native CDC Bridge v1 integration tests (S01)
+    _ = cdc_bridge_test;
 }
 
 test "integration test runner initialized" {
