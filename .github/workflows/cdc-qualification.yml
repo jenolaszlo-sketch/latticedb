@@ -259,7 +259,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/evidence"
-          sha256sum zig-out/lib/* | tee "$RUNNER_TEMP/evidence/native-sha256.txt"
+          find zig-out/lib -maxdepth 1 -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' -o -name '*.a' -o -name '*.lib' \) \
+            | sort | xargs -r sha256sum | tee "$RUNNER_TEMP/evidence/native-sha256.txt"
           ls -l zig-out/lib | tee "$RUNNER_TEMP/evidence/native-ls.txt"
 
       - name: Compile the C harness against the shared library
@@ -295,7 +296,10 @@ jobs:
   # ========================================================================
   bindings:
     name: Bindings ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
+    # The Python 3.9 leg needs an older runner: ubuntu-latest is 26.04 and
+    # setup-python has no 3.9 for it, which is exactly what ci.yml already
+    # works around with its `runner` override.
+    runs-on: ${{ matrix.runner || matrix.os }}
     needs: native
     if: ${{ !cancelled() }}
     strategy:
@@ -312,6 +316,7 @@ jobs:
             artifact: cdc-shared-ubuntu-latest
             python: "3.9"
             suite: python-3.9
+            runner: ubuntu-24.04
           - os: ubuntu-latest
             label: Python 3.12
             artifact: cdc-shared-ubuntu-latest
