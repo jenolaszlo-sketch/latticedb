@@ -537,6 +537,11 @@ pub const BTree = struct {
     /// Look up a key and return an owned copy of its value (if found).
     /// Caller must free the returned slice with freeValue().
     pub fn get(self: *Self, key: []const u8) BTreeError!?[]const u8 {
+        return self.getWithAllocator(self.allocator, key);
+    }
+
+    /// The caller owns the returned value and frees it through allocator.
+    pub fn getWithAllocator(self: *Self, allocator: Allocator, key: []const u8) BTreeError!?[]const u8 {
         var page_id = self.root_page;
 
         // Traverse down to leaf
@@ -551,7 +556,7 @@ pub const BTree = struct {
                 const result = LeafNode.searchSlot(frame.data, key, self.comparator);
                 if (result.found) {
                     const stored = LeafNode.getStoredValue(frame.data, result.slot);
-                    return self.materializeStoredValue(stored) catch |err| return err;
+                    return self.materializeStoredValueWithAllocator(allocator, stored);
                 }
                 return null;
             }
@@ -637,13 +642,17 @@ pub const BTree = struct {
     }
 
     fn materializeStoredValue(self: *Self, stored: StoredValue) BTreeError![]u8 {
+        return self.materializeStoredValueWithAllocator(self.allocator, stored);
+    }
+
+    fn materializeStoredValueWithAllocator(self: *Self, allocator: Allocator, stored: StoredValue) BTreeError![]u8 {
         if (!stored.overflow) {
-            return self.allocator.dupe(u8, stored.value) catch return BTreeError.OutOfMemory;
+            return allocator.dupe(u8, stored.value) catch return BTreeError.OutOfMemory;
         }
 
         const desc = try parseOverflowDescriptor(stored.value);
-        const result = self.allocator.alloc(u8, desc.total_len) catch return BTreeError.OutOfMemory;
-        errdefer self.allocator.free(result);
+        const result = allocator.alloc(u8, desc.total_len) catch return BTreeError.OutOfMemory;
+        errdefer allocator.free(result);
 
         if (desc.local_prefix_len > 0) {
             @memcpy(result[0..desc.local_prefix_len], desc.local_prefix);
@@ -2621,6 +2630,11 @@ pub const BTree = struct {
 
     /// Create an iterator for range scanning
     pub fn range(self: *Self, start_key: ?[]const u8, end_key: ?[]const u8) BTreeError!Iterator {
+        return self.rangeWithAllocator(self.allocator, start_key, end_key);
+    }
+
+    /// Charge transient overflow materialization to the supplied allocator.
+    pub fn rangeWithAllocator(self: *Self, allocator: Allocator, start_key: ?[]const u8, end_key: ?[]const u8) BTreeError!Iterator {
         // Find the starting leaf
         const leaf_page = if (start_key) |key|
             try self.findLeafForKey(key)
@@ -2641,6 +2655,7 @@ pub const BTree = struct {
             .current_slot = start_slot,
             .end_key = end_key,
             .scratch_value = null,
+            .scratch_allocator = allocator,
         };
     }
 
@@ -2706,11 +2721,12 @@ pub const BTree = struct {
         current_slot: u16,
         end_key: ?[]const u8,
         scratch_value: ?[]u8,
+        scratch_allocator: Allocator,
 
         /// Get the next key-value pair
         pub fn next(self: *Iterator) BTreeError!?Entry {
             if (self.scratch_value) |scratch| {
-                self.tree.allocator.free(scratch);
+                self.scratch_allocator.free(scratch);
                 self.scratch_value = null;
             }
 
@@ -2747,7 +2763,7 @@ pub const BTree = struct {
 
             self.current_slot += 1;
             if (stored_entry.overflow) {
-                const materialized = try self.tree.materializeStoredValue(.{
+                const materialized = try self.tree.materializeStoredValueWithAllocator(self.scratch_allocator, .{
                     .value = stored_entry.value,
                     .overflow = true,
                 });
@@ -2796,7 +2812,7 @@ pub const BTree = struct {
         /// Clean up the iterator
         pub fn deinit(self: *Iterator) void {
             if (self.scratch_value) |scratch| {
-                self.tree.allocator.free(scratch);
+                self.scratch_allocator.free(scratch);
                 self.scratch_value = null;
             }
             if (self.current_frame) |frame| {

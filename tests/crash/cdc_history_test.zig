@@ -20,7 +20,10 @@ fn open(fs: *fault.FaultVfs, create: bool) !*Database {
 const Enrollment = enum { fresh, interrupted, complete };
 
 fn checkEnrollment(db: *Database) !Enrollment {
-    const trees = db.streamTreesForStatus().?;
+    const trees = db.streamTreesForStatus() orelse {
+        try std.testing.expectEqual(@as(?[16]u8, null), try db.changefeedHistory());
+        return .fresh;
+    };
     const tracking = try changefeed.transactionFloor(trees);
     const anchors = try changefeed.anchorsEnabled(trees);
     const identity = try db.changefeedHistory();

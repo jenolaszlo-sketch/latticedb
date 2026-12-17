@@ -147,6 +147,7 @@ class Cell:
 
 def verify_cell(path, identity, name, expected, required_witnesses):
     result = load_json(path / "result.json")
+    require(load_json(path / "identity.json") == identity, f"{name}: wrong/missing primary checkout identity")
     require(result.get("schema") == 1 and result.get("cell") == name, f"{name}: wrong result schema/cell")
     require(result.get("identity") == identity, f"{name}: wrong source revision or stale attempt")
     require(result.get("verdict") == "pass" and result.get("error") is None, f"{name}: mandate failed")
@@ -162,7 +163,7 @@ def verify_cell(path, identity, name, expected, required_witnesses):
         outcome = commands[command]
         require(isinstance(outcome, dict) and outcome.get("expected") == wanted, f"{name}/{command}: unexpected receipt")
         if wanted is None:
-            require(outcome.get("exit") == 0 and outcome.get("status") == "passed", f"{name}/{command}: failure")
+            require(type(outcome.get("exit")) is int and outcome["exit"] == 0 and outcome.get("status") == "passed", f"{name}/{command}: failure")
         else:
             require(outcome.get("status") == "failed" and type(outcome.get("exit")) is int
                     and outcome["exit"] > 0, f"{name}/{command}: negative control did not fail as required")

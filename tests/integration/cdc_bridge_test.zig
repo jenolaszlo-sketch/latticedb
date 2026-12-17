@@ -182,13 +182,13 @@ test "G01_T01_STALE_ANCHOR" {
     var key_buf: [changefeed.MAX_KEY_LEN]u8 = undefined;
     const key = changefeed.encodeKey(&key_buf, 1);
     const before = (try trees.events.get(key)).?;
-    defer std.testing.allocator.free(before);
+    defer trees.events.freeValue(before);
     const changed = try std.testing.allocator.dupe(u8, before);
     defer std.testing.allocator.free(changed);
     changed[changed.len - 1] ^= 1;
-    try trees.events.insert(key, changed);
+    try trees.events.replace(key, changed);
     const observed = (try trees.events.get(key)).?;
-    defer std.testing.allocator.free(observed);
+    defer trees.events.freeValue(observed);
     try std.testing.expectEqualSlices(u8, changed, observed);
     const unchanged = (try db.readChangefeedAnchor(1)).?;
     var anchor_bytes: [89]u8 = undefined;
@@ -293,7 +293,7 @@ test "cdc bridge: trim and audit" {
     latest.encode(&token[17..106]);
 
     var dst: [1 << 15]u8 = undefined;
-    const boundary = try cdc_wire.verifyToken(
+    const boundary = cdc_wire.verifyToken(
         .{
             .meta = &db.stream_meta_tree.?,
             .events = &db.stream_events_tree.?,
@@ -421,7 +421,7 @@ test "cdc bridge: limits enforced before read" {
     // capacity > 67108864 (can't allocate that much, but the check is first)
     // The check is on the capacity value, not the actual allocation
     // We test that a max_events below the transaction's count returns SIZE
-    const boundary = try cdc_wire.verifyToken(
+    const boundary = cdc_wire.verifyToken(
         .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },
         allocator,
         &token,
@@ -445,7 +445,7 @@ test "cdc bridge: limits enforced before read" {
     ));
 
     // At 3 it succeeds
-    const batch = try cdc_wire.readBoundedBatch(
+    const batch = cdc_wire.readBoundedBatch(
         allocator,
         .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },
         db.changefeedResolverForCdc(),
@@ -515,7 +515,7 @@ test "cdc bridge: anchor lookup and verify" {
             @memcpy(token[0..16], &HISTORY);
             token[16] = cdc_wire.TOKEN_ANCHOR;
             anchor.encode(&token[17..106]);
-            const verified = try cdc_wire.verifyToken(
+            const verified = cdc_wire.verifyToken(
                 .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },
                 allocator,
                 &token,
@@ -568,4 +568,58 @@ test "cdc bridge: anchor lookup and verify" {
         cdc_wire.QUOTA_BYTES,
     );
     try std.testing.expectError(cdc_wire.WireError.Mismatch, nc2);
+}
+
+fn allocationProbe(probe_allocator: std.mem.Allocator, db: *Database, token: *const [106]u8) !void {
+    const trees = db.streamTreesForStatus().?;
+    _ = try cdc_wire.verifyToken(trees, probe_allocator, token, HISTORY, true, true, cdc_wire.QUOTA_BYTES);
+    var output: [16 * 1024]u8 = undefined;
+    const batch = try cdc_wire.readBoundedBatch(
+        probe_allocator,
+        trees,
+        db.changefeedResolverForCdc(),
+        &output,
+        1,
+        4,
+        cdc_wire.QUOTA_BYTES,
+    );
+    try std.testing.expectEqual(@as(u64, 3), batch.events);
+    var budget = cdc_wire.QuotaAllocator.init(probe_allocator, cdc_wire.QUOTA_BYTES);
+    const audit_result = try changefeed.anchorState(trees, budget.allocator());
+    try std.testing.expect(audit_result.intact);
+    try std.testing.expectEqual(@as(usize, 0), budget.live);
+}
+
+test "G01_H1_ALLOCATIONS" {
+    const path = "cdc_bridge_allocator.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    const db = try open(path, .keep_all);
+    defer db.close();
+    try enroll(db, HISTORY);
+    const blob = [_]u8{'a'} ** 8192;
+    var txn = try db.beginTransaction(.read_write);
+    const node = try db.createNode(&txn, &.{"Allocation"});
+    try db.setNodeProperty(&txn, node, "overflow", .{ .string_val = &blob });
+    try db.commitTransaction(&txn);
+
+    var token = origin();
+    token[16] = cdc_wire.TOKEN_ANCHOR;
+    (try db.readChangefeedAnchor(null)).?.encode(token[17..106]);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProbe, .{ db, &token });
+
+    // A real overflow event must be denied by the quota rather than
+    // materialized through an allocator outside the call budget.
+    var output: [16 * 1024]u8 = undefined;
+    try std.testing.expectError(error.QuotaLimit, cdc_wire.readBoundedBatch(
+        std.testing.allocator,
+        db.streamTreesForStatus().?,
+        db.changefeedResolverForCdc(),
+        &output,
+        1,
+        4,
+        1024,
+    ));
+    try allocationProbe(std.testing.allocator, db, &token);
+    std.debug.print("G01_PASS G01_H1_ALLOCATIONS\n", .{});
 }

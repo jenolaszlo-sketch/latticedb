@@ -276,6 +276,14 @@ static void test_info(void) {
     int nonzero = 0;
     for (int i = 0; i < 32; i++) if (build_id[i]) nonzero = 1;
     check(nonzero, "build identity is not all zero");
+    const char *expected = getenv("LATTICE_CDC_EXPECTED_BUILD_ID");
+    if (expected) {
+        char actual[65];
+        for (size_t i = 0; i < sizeof(build_id); ++i) {
+            snprintf(actual + i * 2, 3, "%02x", (unsigned)build_id[i]);
+        }
+        check(strcmp(actual, expected) == 0, "the running harness loaded the selected build");
+    }
 }
 
 static void test_null_arguments(void) {
@@ -501,7 +509,8 @@ static void test_anchor_and_verify(void) {
     commit_nodes(db, 2, 0, NULL);
     commit_nodes(db, 1, 0, NULL);
     commit_nodes(db, 3, 0, NULL);
-    uint64_t boundaries[3] = {1, 3, 4};
+    const uint64_t boundaries[3] = {1, 3, 4};
+    const uint64_t ends[3] = {2, 3, 6};
 
     uint8_t latest[89];
     check_eq(lattice_cdc_anchor_v1(db, UINT64_MAX, latest), CDC_OK, "the latest anchor is found");
@@ -510,7 +519,8 @@ static void test_anchor_and_verify(void) {
 
     uint8_t inside[89];
     check_eq(lattice_cdc_anchor_v1(db, 5, inside), CDC_OK, "a position inside a transaction resolves");
-    check(memcmp(inside, latest, 89) == 0, "it resolves to the preceding complete boundary");
+    check_u64(le64(inside + 1), 3, "the preceding complete boundary starts at 3");
+    check_u64(le64(inside + 9), 3, "the preceding complete boundary ends at 3");
 
     uint8_t none[89];
     check_eq(lattice_cdc_anchor_v1(db, 0, none), CDC_NONE, "a position below the oldest boundary is NONE");
@@ -518,9 +528,9 @@ static void test_anchor_and_verify(void) {
     static uint8_t buffer[1 << 20];
     for (int i = 0; i < 3; i++) {
         uint8_t at[89];
-        check_eq(lattice_cdc_anchor_v1(db, boundaries[i] + 1, at), CDC_OK, "each exact boundary is found");
+        check_eq(lattice_cdc_anchor_v1(db, ends[i], at), CDC_OK, "each exact boundary is found");
         check_u64(le64(at + 1), boundaries[i], "the anchor's first sequence matches");
-        check_u64(le64(at + 9), boundaries[i] + (i == 1 ? 0 : (i == 0 ? 1 : 2)), "the anchor's last sequence matches");
+        check_u64(le64(at + 9), ends[i], "the anchor's last sequence matches");
         uint8_t token[106];
         make_token(history, at, token);
         check_eq(lattice_cdc_verify_v1(db, token), CDC_OK,
@@ -706,10 +716,41 @@ static void test_read_only_handle(void) {
         printf("G01_FAIL C_ABI_" #name "\n"); \
 } while (0)
 
+static void test_managed_fresh_default(void) {
+    const char *path = scratch_path("managed-default");
+    remove_file(path);
+    lattice_open_options_v5 opts = LATTICE_OPEN_OPTIONS_V5_DEFAULT;
+    opts.create = true;
+    lattice_database *db = NULL;
+    if (lattice_open_v5(path, &opts, &db) != LATTICE_OK) {
+        check(0, "managed default open succeeded");
+        return;
+    }
+    uint8_t status[56];
+    check_eq(lattice_cdc_status_v1(db, status), CDC_OK, "fresh ordinary status is readable");
+    check_eq(status[0], LATTICE_CHANGEFEED_RETENTION_OFF, "fresh ordinary database has OFF retention");
+    lattice_close(db);
+    remove_file(path);
+
+    db = open_db(path);
+    lattice_close(db);
+    opts.create = false;
+    db = NULL;
+    if (lattice_open_v5(path, &opts, &db) != LATTICE_OK) {
+        check(0, "existing database reopen succeeded");
+        return;
+    }
+    check_eq(lattice_cdc_status_v1(db, status), CDC_OK, "existing ordinary status is readable");
+    check_eq(status[0], LATTICE_CHANGEFEED_RETENTION_ALL, "existing retained policy is unchanged");
+    lattice_close(db);
+    remove_file(path);
+}
+
 int main(void) {
     printf("cdc_abi: exercising the v1 C ABI against isolated fixtures\n");
 
     RUN_CASE(info);
+    RUN_CASE(managed_fresh_default);
     RUN_CASE(null_arguments);
     RUN_CASE(enroll_and_identity);
     RUN_CASE(read_against_a_ledger);

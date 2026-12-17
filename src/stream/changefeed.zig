@@ -853,7 +853,7 @@ pub fn anchorState(trees: store.TreeSet, allocator: Allocator) Error!AnchorStatu
     const last = try lastSequence(trees);
     var end_buf: [anchor_prefix.len]u8 = undefined;
     const end = anchorRangeEnd(&end_buf);
-    var iter = trees.meta.range(anchor_prefix, end) catch |err| return mapBTreeError(err);
+    var iter = trees.meta.rangeWithAllocator(allocator, anchor_prefix, end) catch |err| return mapBTreeError(err);
     defer iter.deinit();
 
     var previous: ?Anchor = null;
@@ -966,13 +966,15 @@ pub fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: An
         };
         digestField(&hasher, @intCast(canonical.len));
         hasher.update(canonical);
+        if (ev.sequence == anchor.last_sequence) {
+            var out: [32]u8 = undefined;
+            hasher.final(&out);
+            return std.mem.eql(u8, &out, &anchor.digest);
+        }
         expected += 1;
         try iter.consume();
     }
-    if (expected != anchor.last_sequence +| 1) return false;
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return std.mem.eql(u8, &out, &anchor.digest);
+    return false;
 }
 
 fn hasEventFrom(trees: store.TreeSet, allocator: Allocator, from: u64, low: u64) Error!bool {
@@ -1505,11 +1507,11 @@ pub const MergedIterator = struct {
         errdefer allocator.free(start);
         const end = try legacyEndKey(allocator);
         errdefer allocator.free(end);
-        var legacy = events.range(start, end) catch |err| return mapBTreeError(err);
+        var legacy = events.rangeWithAllocator(allocator, start, end) catch |err| return mapBTreeError(err);
         errdefer legacy.deinit();
         var key_buf: [MAX_KEY_LEN]u8 = undefined;
         // The iterator keeps the end key, so it must outlive it: a constant.
-        var compact = events.range(encodeKey(&key_buf, @max(from_sequence, 1)), &end_key) catch |err| return mapBTreeError(err);
+        var compact = events.rangeWithAllocator(allocator, encodeKey(&key_buf, @max(from_sequence, 1)), &end_key) catch |err| return mapBTreeError(err);
         errdefer compact.deinit();
         var self = MergedIterator{
             .allocator = allocator,

@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - cdc/v1-native-bridge-s01-g01-corrective-requalification-01
+    paths-ignore:
+      - 'docs/evidence/**'
 
 permissions:
   contents: read
@@ -96,6 +98,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -153,6 +156,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -160,19 +164,19 @@ jobs:
         with:
           pattern: g01-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/g01-receipts
-      - run: python -B scripts/qualification/g01_hosted.py aggregate --receipts "${{ runner.temp }}/g01-receipts"
-      - name: Require all provider job results
-        if: always()
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-asset-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/g01-assets
+      - name: Reconcile primary evidence and provider results
+        if: always() && !cancelled()
         env:
           CONTROL_RESULT: ${{ needs.controls.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           BINDING_RESULT: ${{ needs.bindings.result }}
           MUTATION_RESULT: ${{ needs.mutations.result }}
         run: |
-          test "$CONTROL_RESULT" = success
-          test "$NATIVE_RESULT" = success
-          test "$BINDING_RESULT" = success
-          test "$MUTATION_RESULT" = success
+          python -B scripts/qualification/g01_hosted.py aggregate --receipts "${{ runner.temp }}/g01-receipts" --assets "${{ runner.temp }}/g01-assets"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -13,7 +13,7 @@ import * as path from 'path';
 import { Database } from '../src/database';
 import { getBindings } from '../src/ffi/bindings';
 import type { LatticeBindings } from '../src/ffi/bindings';
-import { isLibraryAvailable } from '../src/ffi/library';
+import { getLibraryPath, isLibraryAvailable } from '../src/ffi/library';
 import {
   CDC_ANCHOR_SIZE,
   CDC_BUILD_ID_SIZE,
@@ -200,6 +200,10 @@ describeIfNative('the versioned CDC bridge', () => {
     expect(word & BigInt(CdcCapability.AllV1)).toBe(BigInt(CdcCapability.AllV1));
     expect(word >> BigInt(7)).toBe(BigInt(0));
     expect(buildId).toHaveLength(CDC_BUILD_ID_SIZE);
+    if (process.env.LATTICE_CDC_EXPECTED_BUILD_ID) {
+      expect(buildId.toString('hex')).toBe(process.env.LATTICE_CDC_EXPECTED_BUILD_ID);
+      expect(getLibraryPath()).toBe(process.env.LATTICE_LIB_PATH);
+    }
   });
 
   test('enroll describes a fresh history, then reads one transaction', async () => {

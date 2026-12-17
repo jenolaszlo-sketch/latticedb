@@ -279,12 +279,13 @@ pub const FrameWriter = struct {
 ///
 /// The engine's tag set is the one the header documents, so this is a
 /// bounds-checked copy rather than a re-encoding: bytes survive verbatim.
-pub fn encodeValue(
+fn encodeValue(
+    allocator: Allocator,
     writer: *FrameWriter,
     src: []const u8,
     depth: usize,
     nodes: *u64,
-) WireError!void {
+) WireError!usize {
     if (depth > MAX_VALUE_DEPTH) return WireError.Contract;
     if (nodes.* >= MAX_VALUE_NODES) return WireError.Contract;
     nodes.* += 1;
@@ -337,9 +338,7 @@ pub fn encodeValue(
             var i: u32 = 0;
             while (i < count) : (i += 1) {
                 if (pos >= src.len) return WireError.Contract;
-                const len = try valueLength(src[pos..]);
-                try encodeValue(writer, src[pos..][0..len], depth + 1, nodes);
-                pos += len;
+                pos += try encodeValue(allocator, writer, src[pos..], depth + 1, nodes);
             }
         },
         8 => {
@@ -347,6 +346,8 @@ pub fn encodeValue(
             const count = std.mem.readInt(u32, src[1..5], .little);
             try writer.writeU32(count);
             pos = 5;
+            var keys: std.StringHashMapUnmanaged(void) = .empty;
+            defer keys.deinit(allocator);
             var i: u32 = 0;
             while (i < count) : (i += 1) {
                 if (pos + 4 > src.len) return WireError.Contract;
@@ -355,80 +356,19 @@ pub fn encodeValue(
                 if (@as(usize, key_len) + 4 + pos > src.len) return WireError.Contract;
                 const key = src[pos + 4 ..][0..key_len];
                 if (!std.unicode.utf8ValidateSlice(key)) return WireError.Contract;
+                const entry = keys.getOrPut(allocator, key) catch return WireError.OutOfMemory;
+                if (entry.found_existing) return WireError.Contract;
+                entry.value_ptr.* = {};
                 try writer.writeU32(key_len);
                 try writer.bytes(key);
                 pos += 4 + @as(usize, key_len);
                 if (pos >= src.len) return WireError.Contract;
-                const len = try valueLength(src[pos..]);
-                try encodeValue(writer, src[pos..][0..len], depth + 1, nodes);
-                pos += len;
+                pos += try encodeValue(allocator, writer, src[pos..], depth + 1, nodes);
             }
         },
         else => return WireError.Contract,
     }
-    // The engine's decoder rejects trailing data on a value, and so does the
-    // wire: a stored value that has any left is not a value.
-    if (pos != src.len) return WireError.Contract;
-}
-
-/// Byte length of the value at the start of `src`. Same grammar as
-/// `encodeValue`, without writing anything, so a caller can bound a read
-/// before it allocates or copies.
-pub fn valueLength(src: []const u8) WireError!usize {
-    if (src.len < 1) return WireError.Contract;
-    const tag = src[0];
-    switch (tag) {
-        0 => return 1,
-        1 => return if (src.len < 2) WireError.Contract else 2,
-        2, 3 => {
-            if (src.len < 9) return WireError.Contract;
-            return 9;
-        },
-        4, 5 => {
-            if (src.len < 5) return WireError.Contract;
-            const len = std.mem.readInt(u32, src[1..5], .little);
-            if (len > MAX_TEXT_BYTES) return WireError.Contract;
-            if (@as(usize, len) + 5 > src.len) return WireError.Contract;
-            return 5 + @as(usize, len);
-        },
-        6 => {
-            if (src.len < 5) return WireError.Contract;
-            const dims = std.mem.readInt(u32, src[1..5], .little);
-            const total = @as(usize, dims) * 4;
-            if (total + 5 > src.len) return WireError.Contract;
-            return 5 + total;
-        },
-        7 => {
-            if (src.len < 5) return WireError.Contract;
-            const count = std.mem.readInt(u32, src[1..5], .little);
-            var pos: usize = 5;
-            var i: u32 = 0;
-            while (i < count) : (i += 1) {
-                if (pos >= src.len) return WireError.Contract;
-                const len = try valueLength(src[pos..]);
-                pos += len;
-            }
-            return pos;
-        },
-        8 => {
-            if (src.len < 5) return WireError.Contract;
-            const count = std.mem.readInt(u32, src[1..5], .little);
-            var pos: usize = 5;
-            var i: u32 = 0;
-            while (i < count) : (i += 1) {
-                if (pos + 4 > src.len) return WireError.Contract;
-                const key_len = std.mem.readInt(u32, src[pos..][0..4], .little);
-                if (key_len > MAX_TEXT_BYTES) return WireError.Contract;
-                if (@as(usize, key_len) + 4 + pos > src.len) return WireError.Contract;
-                pos += 4 + @as(usize, key_len);
-                if (pos >= src.len) return WireError.Contract;
-                const len = try valueLength(src[pos..]);
-                pos += len;
-            }
-            return pos;
-        },
-        else => return WireError.Contract,
-    }
+    return pos;
 }
 
 // ---------------------------------------------------------------------------
@@ -437,11 +377,13 @@ pub fn valueLength(src: []const u8) WireError!usize {
 
 /// Encode one event frame. `symbol_name` is the resolved symbol text for the
 /// ops that carry one, and is empty for the ops that carry none.
-pub fn encodeEventFrame(
+fn encodeEventFrame(
+    allocator: Allocator,
     writer: *FrameWriter,
     sequence: u64,
     event: Event,
     symbol_name: []const u8,
+    nodes: *u64,
 ) WireError!void {
     try writer.writeU64(sequence);
     try writer.byte(@intFromEnum(event.op));
@@ -458,9 +400,10 @@ pub fn encodeEventFrame(
         try writer.bytes(symbol_name);
     }
     if (op.isProperty()) {
-        var nodes: u64 = 0;
-        try encodeValue(writer, event.old_value, 0, &nodes);
-        try encodeValue(writer, event.new_value, 0, &nodes);
+        if (try encodeValue(allocator, writer, event.old_value, 1, nodes) != event.old_value.len)
+            return WireError.Contract;
+        if (try encodeValue(allocator, writer, event.new_value, 1, nodes) != event.new_value.len)
+            return WireError.Contract;
     }
 }
 
@@ -582,6 +525,11 @@ fn zeroAnchor() Anchor {
 // Bounded read
 // ---------------------------------------------------------------------------
 
+pub const Resolver = struct {
+    context: *anyopaque,
+    resolve: *const fn (context: *anyopaque, allocator: Allocator, id: u16) changefeed.Error![]const u8,
+};
+
 /// One complete committed transaction, encoded after its anchor.
 pub const BoundedBatch = struct {
     /// The transaction's own certificate.
@@ -607,7 +555,7 @@ pub const BoundedBatch = struct {
 pub fn readBoundedBatch(
     allocator: Allocator,
     trees: TreeSet,
-    resolver: changefeed.Resolver,
+    resolver: Resolver,
     dst: []u8,
     start: ?u64,
     max_events: usize,
@@ -635,6 +583,7 @@ pub fn readBoundedBatch(
     defer walk.deinit();
 
     var events: u64 = 0;
+    var nodes: u64 = 0;
 
     while (true) {
         const next = walk.next() catch |err| switch (err) {
@@ -650,13 +599,13 @@ pub fn readBoundedBatch(
         // The symbol name comes from the resolver when the event carries an
         // id, or from the event itself when a replay named it inline.
         var resolved: ?[]const u8 = null;
-        defer if (resolved) |name| resolver.free(resolver.context, name);
+        defer if (resolved) |name| quota_allocator.free(name);
         const symbol_name: []const u8 = if (!event.op.hasSymbol())
             ""
         else switch (event.symbol) {
             .name => |name| name,
             .id => |id| blk: {
-                resolved = resolver.resolve(resolver.context, id) catch |err| switch (err) {
+                resolved = resolver.resolve(resolver.context, quota_allocator, id) catch |err| switch (err) {
                     error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
                     else => return WireError.Corrupt,
                 };
@@ -664,7 +613,10 @@ pub fn readBoundedBatch(
             },
         };
 
-        try encodeEventFrame(&writer, sequence, event, symbol_name);
+        encodeEventFrame(quota_allocator, &writer, sequence, event, symbol_name, &nodes) catch |err| {
+            if (err == WireError.OutOfMemory and quota_state.overflowed) return WireError.QuotaLimit;
+            return err;
+        };
         events += 1;
     }
 

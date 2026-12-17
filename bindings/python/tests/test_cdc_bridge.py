@@ -7,6 +7,9 @@ through unchanged, so these tests exercise them at that layer: the high-level
 ``Database`` has no bridge API yet.
 """
 
+import hashlib
+import os
+from pathlib import Path
 import struct
 
 import pytest
@@ -73,6 +76,12 @@ class TestCdcInfo:
         bits, build_id = cdc_info()
         assert bits & 0x7F == 0x7F, f"missing capability bits: {bits:#x}"
         assert bits >> 7 == 0, f"reserved bits are set: {bits:#x}"
+        expected = os.environ.get("LATTICE_CDC_EXPECTED_BUILD_ID")
+        if expected is not None:
+            assert bytes(build_id).hex() == expected
+            loaded = Path(get_lib()._lib._name).resolve(strict=True)
+            assert loaded == Path(os.environ["LATTICE_LIB_PATH"]).resolve(strict=True)
+            assert hashlib.sha256(loaded.read_bytes()).hexdigest() == os.environ["LATTICE_CDC_EXPECTED_SHA256"]
 
     def test_build_identity_is_the_exact_size_and_not_zero(self):
         _require_cdc()

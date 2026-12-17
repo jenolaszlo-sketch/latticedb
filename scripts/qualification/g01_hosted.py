@@ -2,6 +2,8 @@
 
 import argparse
 import ctypes
+import json
+import struct
 import os
 from pathlib import Path
 import platform
@@ -27,10 +29,10 @@ TARGETS = {
                   "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"),
 }
 CDC_EXPORTS = ("info", "enroll", "status", "anchor", "audit", "verify", "read", "trim")
-T01 = ("G01_T01_LEDGER", "G01_T01_STALE_ANCHOR")
+T01 = ("G01_T01_LEDGER", "G01_T01_STALE_ANCHOR", "G01_H1_ALLOCATIONS")
 H1 = ("G01_H1_ENROLLMENT_SYNC_CUTS", "G01_H1_ACKNOWLEDGED_COMMIT_REOPEN")
 C_CASES = tuple("C_ABI_" + key for key in (
-    "info", "null_arguments", "enroll_and_identity", "read_against_a_ledger", "limits",
+    "info", "managed_fresh_default", "null_arguments", "enroll_and_identity", "read_against_a_ledger", "limits",
     "anchor_and_verify", "audit_and_trim", "disabled_feed", "read_only_handle",
 ))
 PYTHON_CASES = (
@@ -61,7 +63,7 @@ TS_CASES = (
     "read bounds outside the contract report SIZE, not a failure",
     "a trimmed prefix is a gap, and trim is busy during a write",
 )
-NATIVE_COMMANDS = ("zig-version", "format", "managed-build", "c-layout", "legacy-build", "unit", "integration",
+NATIVE_COMMANDS = ("zig-version", "format", "managed-build", "managed-fast-build", "c-layout", "legacy-build", "unit", "integration",
                    "crash", "fuzz", "t01-build", "t01-run", "h1-build", "h1-run")
 BINDING_COMMANDS = {
     "cabi": ("cc-version", "c-compile", "c-abi"),
@@ -87,8 +89,8 @@ for key, (_, expected) in MUTATIONS.items():
     MUTATION_COMMANDS[f"{key}-run"] = expected
 
 
-def flags_for(rid):
-    return ["-Dtarget=" + TARGETS[rid][2], "-Doptimize=ReleaseSafe", "-Dmanaged-cdc=true", "-j1"]
+def flags_for(rid, optimization="ReleaseSafe"):
+    return ["-Dtarget=" + TARGETS[rid][2], f"-Doptimize={optimization}", "-Dmanaged-cdc=true", "-j1"]
 
 
 def install_zig(work, rid):
@@ -115,14 +117,14 @@ def source_tree(commit):
     return subprocess.check_output(["git", "rev-parse", f"{commit}^{{tree}}"], text=True, timeout=30).strip()
 
 
-def build_input(identity, rid, compiler):
+def build_input(identity, rid, compiler, optimization):
     base = "5100df162dee2419159fd6893bcfca861059c6b2"
     return {
         "abi": 1, "anchor": 2, "bits": 127,
         "baseCommit": base, "baseTree": source_tree(base), "commit": identity["commit"], "tree": identity["tree"],
         "patches": [], "headerSha256": sha(ROOT / "include/lattice.h"), "licenseSha256": sha(ROOT / "LICENSE"),
         "compilerSha256": sha(compiler), "archiveSha256": TARGETS[rid][5], "zig": ZIG,
-        "flags": flags_for(rid), "target": TARGETS[rid][2], "rid": rid, "sdk": "zig-bundled",
+        "flags": flags_for(rid, optimization), "target": TARGETS[rid][2], "rid": rid, "sdk": "zig-bundled",
         "linker": f"zig-{ZIG}", "minimumRuntime": "macOS 11 target" if rid == "osx-arm64" else "unqualified",
         "recipeSha256": sha(Path(__file__)),
     }
@@ -150,24 +152,53 @@ def probe(library, expected_id):
     return {"buildId": expected_id, "capabilities": bits.value, "exports": exports, "librarySha256": sha(library)}
 
 
-def verify_asset(asset_path, identity, rid):
+def native_machine(library, rid):
+    with library.open("rb") as stream:
+        header = stream.read(64)
+        if rid == "linux-x64":
+            return len(header) == 64 and header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\x00"
+        if rid == "osx-arm64":
+            return len(header) >= 8 and header[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+        if len(header) != 64 or header[:2] != b"MZ":
+            return False
+        pe_offset, = struct.unpack_from("<I", header, 60)
+        stream.seek(pe_offset)
+        return stream.read(6) == b"PE\0\0\x64\x86"
+
+
+def verify_asset(asset_path, identity, rid, optimization="ReleaseSafe"):
     asset = load_json(asset_path / "asset.json")
-    require(asset.get("identity") == identity and asset.get("rid") == rid, "native asset identity mismatch")
+    require(set(asset) == {"identity", "rid", "librarySha256", "abiSha256"} and asset.get("identity") == identity
+            and asset.get("rid") == rid, "native asset identity mismatch")
     build_path = asset_path / "build-input.json"
     manifest = load_json(build_path)
     require(build_path.read_bytes() == json_bytes(manifest), "noncanonical build-input manifest")
-    require(manifest.get("commit") == identity["commit"] and manifest.get("tree") == identity["tree"]
-            and manifest.get("rid") == rid and manifest.get("flags") == flags_for(rid)
-            and manifest.get("archiveSha256") == TARGETS[rid][5]
-            and manifest.get("headerSha256") == sha(ROOT / "include/lattice.h")
-            and manifest.get("recipeSha256") == sha(Path(__file__)), "wrong build inputs")
+    fields = {
+        "abi": 1, "anchor": 2, "bits": 127,
+        "baseCommit": "5100df162dee2419159fd6893bcfca861059c6b2",
+        "baseTree": source_tree("5100df162dee2419159fd6893bcfca861059c6b2"),
+        "commit": identity["commit"], "tree": identity["tree"], "patches": [], "zig": ZIG,
+        "rid": rid, "target": TARGETS[rid][2], "flags": flags_for(rid, optimization),
+        "headerSha256": sha(ROOT / "include/lattice.h"), "licenseSha256": sha(ROOT / "LICENSE"),
+        "archiveSha256": TARGETS[rid][5], "sdk": "zig-bundled", "linker": f"zig-{ZIG}",
+        "recipeSha256": sha(Path(__file__)),
+    }
+    require(set(manifest) == set(fields) | {"compilerSha256", "minimumRuntime"}
+            and all(manifest[key] == expected for key, expected in fields.items())
+            and isinstance(manifest["compilerSha256"], str)
+            and re.fullmatch(r"[a-f0-9]{64}", manifest["compilerSha256"])
+            and isinstance(manifest["minimumRuntime"], str) and manifest["minimumRuntime"],
+            "wrong or incomplete build inputs")
     abi = load_json(asset_path / "abi.json")
     require(asset.get("abiSha256") == sha(asset_path / "abi.json"), "native ABI digest mismatch")
-    require(abi.get("cLayout") == "passed" and abi.get("buildId") == sha(build_path)
-            and abi.get("capabilities") == 127 and abi.get("exports") == exports_from_header(), "invalid native ABI evidence")
+    require(set(abi) == {"cLayout", "buildId", "capabilities", "exports", "librarySha256"}
+            and abi.get("cLayout") == "passed" and abi.get("buildId") == sha(build_path)
+            and abi.get("capabilities") == 127 and abi.get("exports") == exports_from_header(),
+            "invalid native ABI evidence")
     library = asset_path / TARGETS[rid][3]
     require(library.is_file() and sha(library) == asset.get("librarySha256") == abi.get("librarySha256"),
             "wrong native library digest")
+    require(native_machine(library, rid), "wrong native binary format or target architecture")
     return library, sha(build_path)
 
 
@@ -177,7 +208,7 @@ def run_native(cell, work, assets, observed):
     require(platform.system() == os_name and platform.machine().lower() in machines, "wrong native runner for RID")
     zig = install_zig(work, rid)
     require(cell.execute("zig-version", [zig, "version"]).strip() == ZIG, "wrong Zig release")
-    manifest = build_input(cell.identity, rid, zig)
+    manifest = build_input(cell.identity, rid, zig, "ReleaseSafe")
     assets.mkdir()
     build_path = assets / "build-input.json"
     put_json(build_path, manifest)
@@ -199,18 +230,54 @@ def run_native(cell, work, assets, observed):
         "abiSha256": sha(assets / "abi.json"),
     })
     verify_asset(assets, cell.identity, rid)
+    fast = assets / "release-fast"
+    fast.mkdir()
+    fast_input = fast / "build-input.json"
+    put_json(fast_input, build_input(cell.identity, rid, zig, "ReleaseFast"))
+    fast_id = sha(fast_input)
+    fast_prefix = work / "managed-fast"
+    cell.execute("managed-fast-build", [zig, "build", "shared", "--prefix", fast_prefix,
+                 *flags_for(rid, "ReleaseFast"), f"-Dcdc-build-id={fast_id}"], environment=env)
+    fast_library = fast_prefix / ("bin" if rid == "win-x64" else "lib") / filename
+    fast_metadata = probe(fast_library, fast_id) | {"cLayout": "passed"}
+    shutil.copyfile(fast_library, fast / filename)
+    put_json(fast / "abi.json", fast_metadata)
+    put_json(fast / "asset.json", {
+        "identity": cell.identity, "rid": rid, "librarySha256": sha(fast / filename),
+        "abiSha256": sha(fast / "abi.json"),
+    })
+    verify_asset(fast, cell.identity, rid, "ReleaseFast")
+    for profile, directory in (("managed-safe", assets), ("managed-fast", fast)):
+        for material in ("build-input.json", "abi.json", "asset.json"):
+            name = f"{profile}-{material}"
+            shutil.copyfile(directory / material, cell.path / name)
+            cell.attach(name)
     observed["ABI"] = "passed"
 
     cell.execute("format", [zig, "fmt", "--check", "."], environment=env)
-    cell.execute("legacy-build", [zig, "build", "--prefix", work / "legacy", *legacy], environment=env)
-    for name in ("unit", "integration", "crash", "fuzz"):
-        step = {"unit": "test", "integration": "integration-test", "crash": "crash-test"}.get(name, "fuzz")
-        cell.execute(name, [zig, "build", step, *legacy, "--test-timeout", "10m"], environment=env)
+    legacy_prefix = work / "legacy"
+    cell.execute("legacy-build", [zig, "build", "--prefix", legacy_prefix, *legacy], environment=env)
+    legacy_dir = assets / "legacy"
+    legacy_dir.mkdir()
+    legacy_library = legacy_prefix / ("bin" if rid == "win-x64" else "lib") / filename
+    require(native_machine(legacy_library, rid), "wrong legacy binary format or target")
+    legacy_handle = ctypes.CDLL(str(legacy_library))
+    require(hasattr(legacy_handle, "lattice_open_v5") and not hasattr(legacy_handle, "lattice_cdc_info_v1"),
+            "legacy profile selection was not respected")
+    shutil.copyfile(legacy_library, legacy_dir / filename)
+    put_json(legacy_dir / "identity.json", {"identity": cell.identity, "rid": rid,
+             "flags": legacy, "librarySha256": sha(legacy_library), "profile": "legacy"})
+    shutil.copyfile(legacy_dir / "identity.json", cell.path / "legacy-identity.json")
+    cell.attach("legacy-identity.json")
     for label, required in (("t01", T01), ("h1", H1)):
         cell.execute(f"{label}-build", [zig, "build", f"g01-{label}", "--prefix", prefix, *flags], environment=env)
         executable = prefix / "bin" / (f"g01-{label}" + (".exe" if rid == "win-x64" else ""))
         output = cell.execute(f"{label}-run", [executable], directory=work, environment=env)
         observed.update(named_passes(output, required))
+
+    for name in ("unit", "integration", "crash", "fuzz"):
+        step = {"unit": "test", "integration": "integration-test", "crash": "crash-test"}.get(name, "fuzz")
+        cell.execute(name, [zig, "build", step, *legacy, "--test-timeout", "10m", "--summary", "all"], environment=env)
 
 
 def junit(path, required=()):
@@ -251,7 +318,17 @@ def run_binding(cell, work, assets, observed):
     library, build_id = verify_asset(assets, cell.identity, "linux-x64")
     put_json(cell.path / "loaded-library.json", probe(library, build_id))
     cell.attach("loaded-library.json")
-    library_env = os.environ | {"LATTICE_LIB_PATH": str(assets), "LD_LIBRARY_PATH": str(assets)}
+    legacy = assets / "legacy"
+    legacy_record = load_json(legacy / "identity.json")
+    legacy_lib = legacy / TARGETS["linux-x64"][3]
+    require(legacy_record.get("identity") == cell.identity and legacy_record.get("rid") == "linux-x64"
+            and legacy_record.get("profile") == "legacy" and sha(legacy_lib) == legacy_record.get("librarySha256")
+            and native_machine(legacy_lib, "linux-x64"), "legacy compatibility asset is untrusted")
+    library_env = os.environ | {
+        "LATTICE_LIB_PATH": str(library), "LD_LIBRARY_PATH": str(assets),
+        "LATTICE_CDC_EXPECTED_BUILD_ID": build_id, "LATTICE_CDC_EXPECTED_SHA256": sha(library),
+    }
+    compatibility_env = os.environ | {"LATTICE_LIB_PATH": str(legacy_lib), "LD_LIBRARY_PATH": str(legacy)}
     if name == "cabi":
         cell.execute("cc-version", ["cc", "--version"])
         binary = work / "cdc-abi"
@@ -271,7 +348,7 @@ def run_binding(cell, work, assets, observed):
         ):
             artifact = cell.path / f"{label}.xml"
             cell.execute(label, [py, "-m", "pytest", "-q", *suite, "--junitxml", artifact],
-                         directory=directory, environment=library_env)
+                         directory=directory, environment=library_env if names else compatibility_env)
             outcomes = junit(cell.attach(artifact.name), names)
             if names:
                 observed.update(outcomes)
@@ -293,17 +370,18 @@ def run_binding(cell, work, assets, observed):
         ):
             report = cell.path / f"{label}.json"
             cell.execute(label, ["npm", "test", "--", "--runInBand", "--json", "--outputFile", report, *args],
-                         directory=directory, environment=library_env | {"LATTICE_REQUIRE_CDC": "1"})
+                         directory=directory, environment=(library_env | {"LATTICE_REQUIRE_CDC": "1"}) if names else compatibility_env)
             observed.update(jest_report(cell.attach(report.name), names))
     elif name == "go":
         cell.execute("go-version", ["go", "version"])
         output = cell.execute("go", ["go", "test", "-json", "-count=1", "-tags", "repolocal", "./..."],
-                              directory=ROOT / "bindings/go", environment=library_env)
-        require(re.search(r'"Action":"pass".*"Test":', output), "Go found no executed tests")
+                              directory=ROOT / "bindings/go", environment=compatibility_env | {"CGO_LDFLAGS": f"-L{legacy} -Wl,-rpath,{legacy}"})
+        go_report(output)
     elif name == "java":
         cell.execute("java-version", ["java", "-version"])
         directory = ROOT / "bindings/java"
-        cell.execute("java", ["mvn", "--batch-mode", "clean", "test"], directory=directory, environment=library_env)
+        cell.execute("java", ["mvn", "--batch-mode", f"-Dlattice.lib.dir={legacy}", "clean", "test"], directory=directory,
+                     environment=compatibility_env)
         reports = list((directory / "target/surefire-reports").glob("TEST-*.xml"))
         require(reports, "missing Surefire result files")
         for index, report in enumerate(sorted(reports)):
@@ -316,19 +394,22 @@ def run_binding(cell, work, assets, observed):
 def mutation_replacement(name):
     wire = ROOT / "src/stream/cdc_wire.zig"
     walk = ROOT / "src/stream/changefeed.zig"
-    encode = "        try encodeEventFrame(&writer, sequence, event, symbol_name);"
+    encode = """        encodeEventFrame(quota_allocator, &writer, sequence, event, symbol_name, &nodes) catch |err| {
+            if (err == WireError.OutOfMemory and quota_state.overflowed) return WireError.QuotaLimit;
+            return err;
+        };"""
     if name == "NC01":
-        return wire, encode, """        if (sequence == 2) {
+        dropped = """        if (sequence == 2) {
             std.debug.print("G01_MUTATION NC01\\n", .{});
         } else {
-            try encodeEventFrame(&writer, sequence, event, symbol_name);
-        }"""
+""" + "\n".join("    " + line for line in encode.splitlines()) + "\n        }"
+        return wire, encode, dropped
     if name == "NC02":
-        return wire, encode, encode + """
+        duplicate = """
         if (sequence == 2) {
             std.debug.print("G01_MUTATION NC02\\n", .{});
-            try encodeEventFrame(&writer, sequence, event, symbol_name);
-        }"""
+""" + "\n".join("    " + line for line in encode.splitlines()) + "\n        }"
+        return wire, encode, encode + duplicate
     if name == "NC03":
         point = "    if (events == 0) return WireError.Corrupt;"
         return wire, point, point + """
@@ -404,19 +485,101 @@ def expectations(name):
     return dict.fromkeys(BINDING_COMMANDS[name]), witness_names
 
 
-def check_aggregate(base, identity, result_path):
+def replay_primary(path, result, name, identity, assets):
+    files = result["files"]
+
+    def artifact(filename):
+        require(filename in files, f"{name}: required primary artifact {filename} not bound")
+        return path / filename
+
+    def log(command):
+        return artifact(f"{command}.log").read_text(encoding="utf-8", errors="replace")
+
+    if name in TARGETS:
+        directory = assets / f"native-asset-{identity['attempt']}-{name}"
+        verify_asset(directory, identity, name)
+        verify_asset(directory / "release-fast", identity, name, "ReleaseFast")
+        for profile, source in (("managed-safe", directory), ("managed-fast", directory / "release-fast")):
+            for filename in ("build-input.json", "abi.json", "asset.json"):
+                require(sha(artifact(f"{profile}-{filename}")) == sha(source / filename),
+                        f"{name}: artifact differs from producer receipt")
+        require(sha(artifact("legacy-identity.json")) == sha(directory / "legacy/identity.json"),
+                f"{name}: legacy identity differs from producer receipt")
+        named_passes(log("t01-run"), T01)
+        named_passes(log("h1-run"), H1)
+        for command in ("unit", "integration", "crash", "fuzz"):
+            summary = re.search(r"\b(\d+)/(\d+) tests passed\b", log(command))
+            require(summary and int(summary[1]) > 0 and summary[1] == summary[2],
+                    f"{name}: {command} has no complete positive execution summary")
+    elif name == "controls":
+        require(re.search(r"Ran 14 tests", log("controls")) and re.search(r"^OK\s*$", log("controls"), re.MULTILINE),
+                "qualification rejection controls incomplete")
+    elif name == "mutations":
+        report = load_json(artifact("mutation.json"))
+        require(set(report.get("controls", {})) == set(MUTATIONS), "missing mutation records")
+        named_passes(log("baseline-run"), T01)
+        named_passes(log("restored-run"), T01)
+        for control, (activation, detected) in MUTATIONS.items():
+            entry = report["controls"][control]
+            output = log(f"{control}-run")
+            require(activation in output and detected in output and entry.get("activated") == activation
+                    and entry.get("detected") == detected and entry.get("baselineSource") != entry.get("mutatedSource")
+                    and entry.get("binarySha256") != report.get("baselineBinary"),
+                    f"{control}: activation or intended detection missing")
+    else:
+        directory = assets / f"native-asset-{identity['attempt']}-linux-x64"
+        library, build_id = verify_asset(directory, identity, "linux-x64")
+        proof = load_json(artifact("loaded-library.json"))
+        require(proof.get("buildId") == build_id and proof.get("librarySha256") == sha(library)
+                and proof.get("exports") == exports_from_header() and proof.get("capabilities") == 127,
+                f"{name}: loader precheck differs from producer evidence")
+        if name == "cabi":
+            named_passes(log("c-abi"), C_CASES)
+        elif name.startswith("python-"):
+            junit(artifact("python-cdc.xml"), PYTHON_CASES)
+            junit(artifact("python-regression.xml"))
+        elif name == "typescript":
+            jest_report(artifact("typescript-cdc.json"), TS_CASES)
+            jest_report(artifact("typescript-regression.json"), ())
+        elif name == "go":
+            go_report(log("go"))
+        elif name == "java":
+            reports = [file for file in files if re.fullmatch(r"java-\d+\.xml", file)]
+            require(reports, "missing required Surefire primary evidence")
+            for file in reports:
+                junit(artifact(file))
+
+
+def go_report(output):
+    events = [json.loads(line) for line in output.splitlines() if line.strip()]
+    require(events and not any(event.get("Action") == "fail" for event in events), "Go failed or missing")
+    started = {(event.get("Package"), event["Test"]) for event in events
+               if event.get("Action") == "run" and "Test" in event}
+    terminal = {(event.get("Package"), event["Test"]) for event in events
+                if event.get("Action") == "pass" and "Test" in event}
+    require(started and terminal == started, "Go test missing or skipped")
+
+
+def check_aggregate(base, assets, identity, result_path):
     outcomes = {}
+    providers = {name: os.environ.get(f"{name.upper()}_RESULT") for name in
+                 ("control", "native", "binding", "mutation")}
     names = [*TARGETS, *BINDING_COMMANDS, "controls", "mutations"]
     for name in names:
         expected, witnesses = expectations(name)
         try:
-            verify_cell(base / f"g01-{identity['attempt']}-{name}", identity, name, expected, witnesses)
+            path = base / f"g01-{identity['attempt']}-{name}"
+            result = verify_cell(path, identity, name, expected, witnesses)
+            replay_primary(path, result, name, identity, assets)
             outcomes[name] = "pass"
-        except (Rejected, KeyError, TypeError, ValueError) as error:
+        except (Rejected, KeyError, TypeError, ValueError, OSError) as error:
             outcomes[name] = str(error)
-    accepted = all(status == "pass" for status in outcomes.values())
-    put_json(result_path, {"identity": identity, "requiredCells": names, "actualCells": outcomes, "passed": accepted})
-    require(accepted, f"mandatory evidence rejected: {outcomes}")
+    accepted = all(status == "pass" for status in outcomes.values()) and all(
+        status == "success" for status in providers.values()
+    )
+    put_json(result_path, {"identity": identity, "requiredCells": names, "actualCells": outcomes,
+                           "providerOutcomes": providers, "passed": accepted})
+    require(accepted, f"mandatory evidence rejected: {outcomes} / {providers}")
 
 
 def main():
@@ -429,7 +592,7 @@ def main():
     base = Path(os.environ["RUNNER_TEMP"]) / f"g01-{identity['run']}-{identity['attempt']}"
     if args.cell == "aggregate":
         base.mkdir(parents=True, exist_ok=True)
-        check_aggregate(args.receipts.resolve(strict=True), identity, base / "aggregate.json")
+        check_aggregate(args.receipts.resolve(), args.assets.resolve(), identity, base / "aggregate.json")
         return
     work = base / "work"
     work.mkdir(parents=True, exist_ok=True)
@@ -444,7 +607,7 @@ def main():
             run_native(cell, work, base / "asset", observed)
         elif args.cell == "controls":
             output = cell.execute("controls", [sys.executable, "-B", ROOT / "scripts/qualification/test_g01_gate.py"])
-            require(re.search(r"Ran 14 tests", output) and "skipped" not in output.lower(), "incomplete control execution")
+            require(re.search(r"Ran 14 tests", output) and re.search(r"^OK\s*$", output, re.MULTILINE), "incomplete control execution")
             observed["gate-controls"] = "passed"
         elif args.cell == "mutations":
             run_mutations(cell, work, observed)

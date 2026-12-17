@@ -4282,8 +4282,16 @@ pub const Database = struct {
     /// The symbol-name resolver the CDC bridge uses to name the keys, labels
     /// and edge types its events carry. Exposed so the bridge resolves
     /// symbols through exactly the same path the record reader uses.
-    pub fn changefeedResolverForCdc(self: *Self) changefeed_mod.Resolver {
-        return self.changefeedResolver();
+    pub fn changefeedResolverForCdc(self: *Self) lattice.stream.cdc_wire.Resolver {
+        return .{ .context = self, .resolve = resolveSymbolForCdc };
+    }
+
+    fn resolveSymbolForCdc(context: *anyopaque, allocator: Allocator, id: u16) changefeed_mod.Error![]const u8 {
+        const self: *Self = @ptrCast(@alignCast(context));
+        return self.symbol_table.resolveWithAllocator(allocator, id) catch |err| switch (err) {
+            error.OutOfMemory => changefeed_mod.Error.OutOfMemory,
+            else => changefeed_mod.Error.InvalidRecord,
+        };
     }
 
     fn streamTreesForWrite(self: *Self) DatabaseError!stream_store_mod.TreeSet {

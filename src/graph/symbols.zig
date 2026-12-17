@@ -168,30 +168,18 @@ pub const SymbolTable = struct {
         return SymbolError.NotFound;
     }
 
-    /// Resolve a symbol ID to its string
+    /// Resolve a symbol ID to its string.
     pub fn resolve(self: *Self, id: SymbolId) SymbolError![]const u8 {
-        if (id == NULL_SYMBOL) {
-            return SymbolError.InvalidSymbol;
-        }
+        return self.resolveWithAllocator(self.allocator, id);
+    }
 
+    /// The caller frees the owned result with the same allocator.
+    pub fn resolveWithAllocator(self: *Self, allocator: Allocator, id: SymbolId) SymbolError![]const u8 {
+        if (id == NULL_SYMBOL) return SymbolError.InvalidSymbol;
         var id_bytes: [2]u8 = undefined;
         std.mem.writeInt(u16, &id_bytes, id, .little);
-
-        const result = self.reverse.get(&id_bytes) catch |err| {
-            return mapBTreeError(err);
-        };
-
-        if (result) |value| {
-            defer self.reverse.freeValue(value);
-            // Copy to allocated memory since btree buffer is temporary
-            const copy = self.allocator.alloc(u8, value.len) catch {
-                return SymbolError.OutOfMemory;
-            };
-            @memcpy(copy, value);
-            return copy;
-        }
-
-        return SymbolError.NotFound;
+        const result = self.reverse.getWithAllocator(allocator, &id_bytes) catch |err| return mapBTreeError(err);
+        return result orelse SymbolError.NotFound;
     }
 
     /// Check if a string is already interned
