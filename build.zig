@@ -196,6 +196,19 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // ReleaseFast: strip debug info. Zig writes cache-directory-dependent
+    // absolute paths (generated modules and compiler artifacts under the
+    // global and local caches) into DWARF, so two builds of identical inputs
+    // in separate cache directories are not byte-identical while debug info
+    // is emitted. The G01 qualification requires a byte-identical repeat
+    // ReleaseFast build from separate caches, which is only satisfiable
+    // without DWARF. Unwind tables and frame pointers are unchanged.
+    if (optimize == .ReleaseFast) {
+        for ([_]*std.Build.Module{ lib_module, shared_lib_module, cli_module }) |mod| {
+            mod.strip = true;
+        }
+    }
+
     // Install artifacts
     b.installArtifact(lib);
     b.installArtifact(shared_lib);
