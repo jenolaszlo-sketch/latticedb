@@ -556,7 +556,7 @@ pub const BTree = struct {
                 const result = LeafNode.searchSlot(frame.data, key, self.comparator);
                 if (result.found) {
                     const stored = LeafNode.getStoredValue(frame.data, result.slot);
-                    return self.materializeStoredValueWithAllocator(allocator, stored);
+                    return try self.materializeStoredValueWithAllocator(allocator, stored);
                 }
                 return null;
             }

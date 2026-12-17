@@ -52,20 +52,12 @@ fn anchorStatus(db: *Database) !changefeed.AnchorStatus {
 }
 
 fn audit(db: *Database) !changefeed.AnchorStatus {
-    const trees = .{
-        .meta = &db.stream_meta_tree.?,
-        .events = &db.stream_events_tree.?,
-        .offsets = &db.stream_offsets_tree.?,
-    };
+    const trees = db.streamTreesForStatus().?;
     return try changefeed.anchorState(trees, std.testing.allocator);
 }
 
 fn trimBelow(db: *Database, floor: u64) !u64 {
-    const trees = .{
-        .meta = &db.stream_meta_tree.?,
-        .events = &db.stream_events_tree.?,
-        .offsets = &db.stream_offsets_tree.?,
-    };
+    const trees = db.streamTreesForStatus().?;
     return (try changefeed.trimBelow(trees, std.testing.allocator, floor, std.math.maxInt(u64))).removed;
 }
 
@@ -233,8 +225,8 @@ test "cdc bridge: enrollment order and idempotency" {
     trees = db.?.streamTreesForStatus().?;
     try std.testing.expectEqual(@as(?u64, 1), try changefeed.transactionFloor(trees));
     try std.testing.expect(try changefeed.anchorsEnabled(trees));
-    const hist = try db.?.changefeedHistory();
-    try std.testing.expectEqualSlices(u8, &HISTORY, hist.?);
+    const hist = (try db.?.changefeedHistory()).?;
+    try std.testing.expectEqualSlices(u8, &HISTORY, &hist);
 
     // Foreign identity refused
     var foreign = HISTORY;
@@ -290,7 +282,7 @@ test "cdc bridge: trim and audit" {
     @memset(&token, 0);
     @memcpy(token[0..16], &HISTORY);
     token[16] = cdc_wire.TOKEN_ANCHOR;
-    latest.encode(&token[17..106]);
+    latest.encode(token[17..106]);
 
     var dst: [1 << 15]u8 = undefined;
     const boundary = cdc_wire.verifyToken(
@@ -412,7 +404,7 @@ test "cdc bridge: limits enforced before read" {
         allocator,
         .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },
         db.changefeedResolverForCdc(),
-        &dst[0..127],
+        dst[0..127],
         1,
         65536,
         cdc_wire.QUOTA_BYTES,
@@ -514,7 +506,7 @@ test "cdc bridge: anchor lookup and verify" {
             @memset(&token, 0);
             @memcpy(token[0..16], &HISTORY);
             token[16] = cdc_wire.TOKEN_ANCHOR;
-            anchor.encode(&token[17..106]);
+            anchor.encode(token[17..106]);
             const verified = cdc_wire.verifyToken(
                 .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },
                 allocator,
@@ -540,7 +532,7 @@ test "cdc bridge: anchor lookup and verify" {
     forged.first_sequence = latest.?.first_sequence;
     forged.last_sequence = latest.?.last_sequence;
     forged.event_count = latest.?.event_count;
-    forged.encode(&token[17..106]);
+    forged.encode(token[17..106]);
     const nc = cdc_wire.verifyToken(
         .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },
         allocator,
@@ -556,7 +548,7 @@ test "cdc bridge: anchor lookup and verify" {
     @memset(&token, 0);
     @memcpy(token[0..16], &HISTORY);
     token[16] = cdc_wire.TOKEN_ANCHOR;
-    latest.?.encode(&token[17..106]);
+    latest.?.encode(token[17..106]);
     token[105] ^= 0x01;
     const nc2 = cdc_wire.verifyToken(
         .{ .meta = &db.stream_meta_tree.?, .events = &db.stream_events_tree.?, .offsets = &db.stream_offsets_tree.? },

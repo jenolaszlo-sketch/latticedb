@@ -3150,7 +3150,7 @@ comptime {
     }
 }
 
-fn lattice_cdc_info_v1(bits: ?*u64, build_id: ?*[32]u8) callconv(.c) i32 {
+pub fn lattice_cdc_info_v1(bits: ?*u64, build_id: ?*[32]u8) callconv(.c) i32 {
     const out_bits = bits orelse return CdcResult.argument.code();
     const out_id = build_id orelse return CdcResult.argument.code();
     out_bits.* = cdc_info_bits;
@@ -3165,7 +3165,7 @@ fn lattice_cdc_info_v1(bits: ?*u64, build_id: ?*[32]u8) callconv(.c) i32 {
 /// rather than replaced, because replacing one would strand every anchor
 /// already written against it. Only a writable, quiescent, unenrolled
 /// database with no retained events may enroll.
-fn lattice_cdc_enroll_v1(db: ?*lattice_database, history: ?*const [16]u8) callconv(.c) i32 {
+pub fn lattice_cdc_enroll_v1(db: ?*lattice_database, history: ?*const [16]u8) callconv(.c) i32 {
     const bytes = history orelse return CdcResult.argument.code();
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
     defer releaseDb(db_handle);
@@ -3196,7 +3196,7 @@ fn lattice_cdc_enroll_v1(db: ?*lattice_database, history: ?*const [16]u8) callco
 ///
 /// A status may describe a database that is off or unenrolled; that is a
 /// useful answer, not a failure.
-fn lattice_cdc_status_v1(db: ?*lattice_database, status: ?*[56]u8) callconv(.c) i32 {
+pub fn lattice_cdc_status_v1(db: ?*lattice_database, status: ?*[56]u8) callconv(.c) i32 {
     const destination = status orelse return CdcResult.argument.code();
     var out = [_]u8{0} ** 56;
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
@@ -3242,7 +3242,7 @@ fn lattice_cdc_status_v1(db: ?*lattice_database, status: ?*[56]u8) callconv(.c) 
 
 /// The greatest retained anchor at or before `at_or_before` (UINT64_MAX for
 /// the latest). NONE when there is none.
-fn lattice_cdc_anchor_v1(db: ?*lattice_database, at_or_before: u64, anchor: ?*[89]u8) callconv(.c) i32 {
+pub fn lattice_cdc_anchor_v1(db: ?*lattice_database, at_or_before: u64, anchor: ?*[89]u8) callconv(.c) i32 {
     const out = anchor orelse return CdcResult.argument.code();
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
     defer releaseDb(db_handle);
@@ -3271,7 +3271,7 @@ fn lattice_cdc_anchor_v1(db: ?*lattice_database, at_or_before: u64, anchor: ?*[8
 
 /// Audit the retained anchor chain. GAP when a cut is attributable to
 /// retention, CORRUPT otherwise.
-fn lattice_cdc_audit_v1(db: ?*lattice_database) callconv(.c) i32 {
+pub fn lattice_cdc_audit_v1(db: ?*lattice_database) callconv(.c) i32 {
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
     defer releaseDb(db_handle);
 
@@ -3311,7 +3311,7 @@ fn lattice_cdc_audit_v1(db: ?*lattice_database) callconv(.c) i32 {
 /// Verify a caller's token against this history: identity, enrollment,
 /// retention, position, and the exact stored anchor recomputed from stored
 /// events. Never accepts a predecessor-only lookup.
-fn lattice_cdc_verify_v1(db: ?*lattice_database, token: ?*const [106]u8) callconv(.c) i32 {
+pub fn lattice_cdc_verify_v1(db: ?*lattice_database, token: ?*const [106]u8) callconv(.c) i32 {
     const bytes = token orelse return CdcResult.argument.code();
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
     defer releaseDb(db_handle);
@@ -3348,7 +3348,7 @@ fn lattice_cdc_verify_v1(db: ?*lattice_database, token: ?*const [106]u8) callcon
 /// Read one complete committed transaction after the verified boundary,
 /// preceded by its anchor. EMPTY only at a validated tail; SIZE rather than
 /// a truncated batch when the transaction does not fit.
-fn lattice_cdc_read_v1(
+pub fn lattice_cdc_read_v1(
     db: ?*lattice_database,
     token: ?*const [106]u8,
     max_events: u64,
@@ -3418,7 +3418,7 @@ fn lattice_cdc_read_v1(
 /// Apply the retention policy in full now and report how many events went.
 /// Delegates to `lattice_changefeed_trim`'s existing storage behavior, so
 /// the two cannot disagree about what trimming means.
-fn lattice_cdc_trim_v1(db: ?*lattice_database, removed: ?*u64) callconv(.c) i32 {
+pub fn lattice_cdc_trim_v1(db: ?*lattice_database, removed: ?*u64) callconv(.c) i32 {
     if (removed) |out| out.* = 0;
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
     defer releaseDb(db_handle);
