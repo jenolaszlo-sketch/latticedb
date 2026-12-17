@@ -593,6 +593,20 @@ pub const BTree = struct {
     /// Release before inserting into or deleting from this tree: a write
     /// that reaches the pinned leaf waits for its latch, which never comes.
     pub fn getBorrowed(self: *Self, key: []const u8) BTreeError!?BorrowedValue {
+        return self.borrow(key, true);
+    }
+
+    /// Copy an exact-size inline metadata value without allocating. An
+    /// overflow descriptor at a fixed-width key is malformed metadata.
+    pub fn getFixed(self: *Self, key: []const u8, buffer: []u8) BTreeError!bool {
+        var borrowed = (try self.borrow(key, false)) orelse return false;
+        defer borrowed.release();
+        if (borrowed.bytes.len != buffer.len) return BTreeError.InvalidPage;
+        @memcpy(buffer, borrowed.bytes);
+        return true;
+    }
+
+    fn borrow(self: *Self, key: []const u8, allow_overflow: bool) BTreeError!?BorrowedValue {
         var page_id = self.root_page;
         while (true) {
             const frame = self.bp.fetchPage(page_id, .shared) catch return BTreeError.BufferPoolFull;
@@ -606,6 +620,10 @@ pub const BTree = struct {
                 const stored = LeafNode.getStoredValue(frame.data, result.slot);
                 if (!stored.overflow) {
                     return .{ .bytes = stored.value, .tree = self, .frame = frame, .owned = null };
+                }
+                if (!allow_overflow) {
+                    self.bp.unpinPage(frame, false);
+                    return BTreeError.InvalidPage;
                 }
                 const owned = self.materializeStoredValue(stored) catch |err| {
                     self.bp.unpinPage(frame, false);
@@ -2833,6 +2851,15 @@ pub const BTree = struct {
 
         /// Get the previous key-value pair
         pub fn next(self: *BackwardIterator) BTreeError!?Entry {
+            return self.advance(true);
+        }
+
+        /// Fixed metadata records must be inline, even when corrupt.
+        pub fn nextInline(self: *BackwardIterator) BTreeError!?Entry {
+            return self.advance(false);
+        }
+
+        fn advance(self: *BackwardIterator, allow_overflow: bool) BTreeError!?Entry {
             if (self.scratch_value) |scratch| {
                 self.tree.allocator.free(scratch);
                 self.scratch_value = null;
@@ -2861,6 +2888,7 @@ pub const BTree = struct {
                     }
                 }
                 if (stored_entry.overflow) {
+                    if (!allow_overflow) return BTreeError.InvalidPage;
                     const materialized = try self.tree.materializeStoredValue(.{
                         .value = stored_entry.value,
                         .overflow = true,

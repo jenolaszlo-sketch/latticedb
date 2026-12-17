@@ -88,6 +88,9 @@ test "G01_T01_LEDGER" {
     var writer = try db.beginTransaction(.read_write);
     ids[0] = try db.createNode(&writer, &.{});
     ids[1] = try db.createNode(&writer, &.{});
+    try std.testing.expectError(DatabaseError.TransactionConflict, db.beginTransaction(.read_write));
+    const uncommitted = origin();
+    try std.testing.expectEqual(@as(?u64, null), (try verify(db, &uncommitted)).start);
     try db.commitTransaction(&writer);
 
     writer = try db.beginTransaction(.read_write);
@@ -614,4 +617,52 @@ test "G01_H1_ALLOCATIONS" {
     ));
     try allocationProbe(std.testing.allocator, db, &token);
     std.debug.print("G01_PASS G01_H1_ALLOCATIONS\n", .{});
+}
+
+test "G01_T01_TRIM_CUTS" {
+    const path = "cdc_bridge_each_cut.ltdb";
+    for (1..8) |floor| {
+        cleanup(path);
+        defer cleanup(path);
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try enroll(db, HISTORY);
+        try commitNodes(db, 1, null);
+        try commitNodes(db, 3, null);
+        try commitNodes(db, 2, null);
+        try std.testing.expectEqual(@as(u64, floor - 1), try trimBelow(db, floor));
+        const trees = db.streamTreesForStatus().?;
+        try std.testing.expectEqual(@as(u64, floor), try changefeed.floor(trees));
+        const status = try db.changefeedStatus();
+        try std.testing.expectEqual(@as(u64, 6), status.last_sequence);
+        try std.testing.expectEqual(if (floor == 7) null else @as(?u64, floor), status.oldest_sequence);
+        const boundary = origin();
+        if (floor == 1) {
+            try std.testing.expectEqual(@as(?u64, 1), (try verify(db, &boundary)).start);
+        } else {
+            try std.testing.expectError(error.Gap, verify(db, &boundary));
+        }
+        const retained = try db.readChangefeedAnchor(null);
+        if (floor <= 5) {
+            try std.testing.expectEqual(@as(u64, 5), retained.?.first_sequence);
+            try std.testing.expectEqual(@as(u64, 6), retained.?.last_sequence);
+        } else {
+            try std.testing.expectEqual(@as(?changefeed.Anchor, null), retained);
+        }
+    }
+    std.debug.print("G01_PASS G01_T01_TRIM_CUTS\n", .{});
+}
+
+test "G01_H1_METADATA_SIZE" {
+    const path = "cdc_bridge_metadata_size.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    const db = try open(path, .keep_all);
+    defer db.close();
+    try enroll(db, HISTORY);
+    const trees = db.streamTreesForStatus().?;
+    const bad_history = [_]u8{0xA5} ** 8192;
+    try trees.meta.replace(changefeed.cdc_history_key, &bad_history);
+    try std.testing.expectError(error.InvalidRecord, db.changefeedHistory());
+    std.debug.print("G01_PASS G01_H1_METADATA_SIZE\n", .{});
 }

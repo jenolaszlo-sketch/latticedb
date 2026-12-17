@@ -17,7 +17,7 @@ fn open(fs: *fault.FaultVfs, create: bool) !*Database {
     }, fs.vfs());
 }
 
-const Enrollment = enum { fresh, interrupted, complete };
+const Enrollment = enum { fresh, tracking_only, anchors_without_identity, complete };
 
 fn checkEnrollment(db: *Database) !Enrollment {
     const trees = db.streamTreesForStatus() orelse {
@@ -36,7 +36,7 @@ fn checkEnrollment(db: *Database) !Enrollment {
     if (!anchors and tracking == null) return .fresh;
     try std.testing.expect(tracking != null);
     try std.testing.expectError(error.TrackingUnavailable, db.enrollChangefeedCdc(history));
-    return .interrupted;
+    return if (anchors) .anchors_without_identity else .tracking_only;
 }
 
 test "G01_H1_ENROLLMENT_SYNC_CUTS" {
@@ -51,7 +51,7 @@ test "G01_H1_ENROLLMENT_SYNC_CUTS" {
     try std.testing.expectEqual(Enrollment.complete, try checkEnrollment(db));
 
     var prng = std.Random.DefaultPrng.init(0x6485c001);
-    var saw = [_]bool{false} ** 3;
+    var saw = [_]bool{false} ** 4;
     var syncs: usize = 0;
     for (start..end) |index| {
         if (!fs.trace.items[index].isSync()) continue;
@@ -78,7 +78,8 @@ test "G01_H1_ENROLLMENT_SYNC_CUTS" {
         }
     }
     try std.testing.expect(syncs >= 3);
-    try std.testing.expect(saw[@intFromEnum(Enrollment.interrupted)]);
+    try std.testing.expect(saw[@intFromEnum(Enrollment.tracking_only)]);
+    try std.testing.expect(saw[@intFromEnum(Enrollment.anchors_without_identity)]);
     try std.testing.expect(saw[@intFromEnum(Enrollment.complete)]);
     std.debug.print("G01_PASS G01_H1_ENROLLMENT_SYNC_CUTS\n", .{});
 }

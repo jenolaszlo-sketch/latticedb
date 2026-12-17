@@ -29,7 +29,7 @@ TARGETS = {
                   "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"),
 }
 CDC_EXPORTS = ("info", "enroll", "status", "anchor", "audit", "verify", "read", "trim")
-T01 = ("G01_T01_LEDGER", "G01_T01_STALE_ANCHOR", "G01_H1_ALLOCATIONS")
+T01 = ("G01_T01_LEDGER", "G01_T01_STALE_ANCHOR", "G01_T01_TRIM_CUTS", "G01_H1_ALLOCATIONS", "G01_H1_METADATA_SIZE")
 H1 = ("G01_H1_ENROLLMENT_SYNC_CUTS", "G01_H1_ACKNOWLEDGED_COMMIT_REOPEN")
 C_CASES = tuple("C_ABI_" + key for key in (
     "info", "managed_fresh_default", "null_arguments", "enroll_and_identity", "read_against_a_ledger", "limits",
@@ -153,17 +153,42 @@ def probe(library, expected_id):
 
 
 def native_machine(library, rid):
+    size = library.stat().st_size
     with library.open("rb") as stream:
         header = stream.read(64)
         if rid == "linux-x64":
-            return len(header) == 64 and header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\x00"
+            if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or header[16:20] != b"\x03\x00\x3e\x00":
+                return False
+            ph_offset, = struct.unpack_from("<Q", header, 32)
+            eh_size, ph_size, ph_count = struct.unpack_from("<HHH", header, 52)
+            if eh_size != 64 or ph_size != 56 or not ph_count or ph_offset < 64 or ph_offset + ph_count * ph_size > size:
+                return False
+            stream.seek(ph_offset)
+            loaded = False
+            for _ in range(ph_count):
+                entry = stream.read(ph_size)
+                kind, _, offset, _, _, file_size = struct.unpack_from("<IIQQQQ", entry)
+                if kind == 1 and file_size > 0 and offset + file_size <= size:
+                    loaded = True
+            return loaded
         if rid == "osx-arm64":
-            return len(header) >= 8 and header[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+            if len(header) != 64 or header[:8] != b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01":
+                return False
+            file_type, commands, command_bytes = struct.unpack_from("<III", header, 12)
+            return file_type == 6 and commands > 0 and 32 + command_bytes < size and commands * 8 <= command_bytes
         if len(header) != 64 or header[:2] != b"MZ":
             return False
         pe_offset, = struct.unpack_from("<I", header, 60)
+        if pe_offset < 64 or pe_offset + 24 > size:
+            return False
         stream.seek(pe_offset)
-        return stream.read(6) == b"PE\0\0\x64\x86"
+        pe = stream.read(24)
+        if pe[:6] != b"PE\0\0\x64\x86":
+            return False
+        count, = struct.unpack_from("<H", pe, 6)
+        optional_size, flags = struct.unpack_from("<HH", pe, 20)
+        return bool(flags & 0x2000 and count and optional_size >= 2 and
+                    pe_offset + 24 + optional_size + count * 40 < size and stream.read(2) == b"\x0b\x02")
 
 
 def verify_asset(asset_path, identity, rid, optimization="ReleaseSafe"):
@@ -220,8 +245,11 @@ def run_native(cell, work, assets, observed):
     cell.execute("managed-build", [zig, "build", "shared", "--prefix", prefix, *flags], environment=env)
     library = prefix / ("bin" if rid == "win-x64" else "lib") / filename
     metadata = probe(library, build_id)
-    cell.execute("c-layout", [zig, "cc", "-target", target, "-std=c11", "-I", ROOT / "include",
-                              "-fsyntax-only", ROOT / "tests/g01_abi_layout.c"], environment=env)
+    layout_object = cell.path / "abi-layout.o"
+    cell.execute("c-layout", [zig, "cc", "-target", target, "-std=c11", "-Werror=incompatible-pointer-types",
+                              "-I", "include", "-c", "tests/g01_abi_layout.c", "-o", layout_object],
+                 directory=ROOT, environment=env)
+    cell.attach(layout_object.name)
     metadata["cLayout"] = "passed"
     shutil.copyfile(library, assets / filename)
     put_json(assets / "abi.json", metadata)
@@ -505,6 +533,7 @@ def replay_primary(path, result, name, identity, assets):
                         f"{name}: artifact differs from producer receipt")
         require(sha(artifact("legacy-identity.json")) == sha(directory / "legacy/identity.json"),
                 f"{name}: legacy identity differs from producer receipt")
+        artifact("abi-layout.o")
         named_passes(log("t01-run"), T01)
         named_passes(log("h1-run"), H1)
         for command in ("unit", "integration", "crash", "fuzz"):
@@ -563,7 +592,7 @@ def go_report(output):
 def check_aggregate(base, assets, identity, result_path):
     outcomes = {}
     providers = {name: os.environ.get(f"{name.upper()}_RESULT") for name in
-                 ("control", "native", "binding", "mutation")}
+                 ("control", "linux", "native", "binding", "mutation")}
     names = [*TARGETS, *BINDING_COMMANDS, "controls", "mutations"]
     for name in names:
         expected, witnesses = expectations(name)

@@ -527,12 +527,9 @@ pub fn setCdcHistory(trees: store.TreeSet, history: [16]u8) Error!void {
 /// so a zeroed record can only be corruption and is reported as such rather
 /// than read as an identity.
 pub fn cdcHistory(trees: store.TreeSet) Error!?[16]u8 {
-    const value = trees.meta.get(cdc_history_key) catch |err| return mapBTreeError(err);
-    const bytes = value orelse return null;
-    defer trees.meta.freeValue(bytes);
-    if (bytes.len != 16) return Error.InvalidRecord;
     var out: [16]u8 = undefined;
-    @memcpy(&out, bytes[0..16]);
+    if (!(trees.meta.getFixed(cdc_history_key, &out) catch |err| return mapMetadataError(err))) return null;
+    if (std.mem.allEqual(u8, &out, 0)) return Error.InvalidRecord;
     return out;
 }
 
@@ -639,7 +636,7 @@ fn latestAnchor(trees: store.TreeSet) Error!?Anchor {
     const end = anchorRangeEnd(&end_buf);
     var iter = trees.meta.rangeBackward(anchor_prefix, end) catch |err| return mapBTreeError(err);
     defer iter.deinit();
-    const entry = (iter.next() catch |err| return mapBTreeError(err)) orelse return null;
+    const entry = (iter.nextInline() catch |err| return mapMetadataError(err)) orelse return null;
     const anchor = try Anchor.decode(entry.value);
     if (entry.key.len != anchor_prefix.len + 8 or
         std.mem.readInt(u64, entry.key[anchor_prefix.len..][0..8], .big) != anchor.last_sequence)
@@ -826,7 +823,7 @@ fn anchorAtOrBeforeRaw(trees: store.TreeSet, position: u64) Error!?Anchor {
     const end = anchorLookupEnd(&end_buf, position);
     var iter = trees.meta.rangeBackward(anchor_prefix, end) catch |err| return mapBTreeError(err);
     defer iter.deinit();
-    const entry = (iter.next() catch |err| return mapBTreeError(err)) orelse return null;
+    const entry = (iter.nextInline() catch |err| return mapMetadataError(err)) orelse return null;
     const anchor = try Anchor.decode(entry.value);
     if (entry.key.len != anchor_prefix.len + 8 or
         std.mem.readInt(u64, entry.key[anchor_prefix.len..][0..8], .big) != anchor.last_sequence)
@@ -1020,6 +1017,10 @@ fn trimAnchors(trees: store.TreeSet, allocator: Allocator, new_floor: u64) Error
     }
 }
 
+fn mapMetadataError(err: BTreeError) Error {
+    return if (err == BTreeError.InvalidPage) Error.InvalidRecord else mapBTreeError(err);
+}
+
 fn mapBTreeError(err: BTreeError) Error {
     return switch (err) {
         BTreeError.OutOfMemory => Error.OutOfMemory,
@@ -1038,11 +1039,9 @@ fn mapStoreError(err: store.StreamError) Error {
 }
 
 fn getU64(tree: *BTree, key: []const u8) Error!?u64 {
-    const value = tree.get(key) catch |err| return mapBTreeError(err);
-    const bytes = value orelse return null;
-    defer tree.freeValue(bytes);
-    if (bytes.len != 8) return Error.InvalidRecord;
-    return std.mem.readInt(u64, bytes[0..8], .little);
+    var bytes: [8]u8 = undefined;
+    if (!(tree.getFixed(key, &bytes) catch |err| return mapMetadataError(err))) return null;
+    return std.mem.readInt(u64, &bytes, .little);
 }
 
 fn putU64(tree: *BTree, key: []const u8, value: u64) Error!void {

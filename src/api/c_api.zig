@@ -3135,6 +3135,15 @@ fn mapChangefeedErrorCdc(err: changefeed_mod.Error) CdcResult {
 /// caller that is promised fewer than seven has an older or partial library.
 const cdc_info_bits: u64 = 0x7f;
 
+fn mapCdcHistoryError(err: (DatabaseError || changefeed_mod.Error)) CdcResult {
+    return switch (err) {
+        error.OutOfMemory => .memory,
+        error.IoError => .io,
+        error.InvalidRecord, error.InvalidDatabase => .corrupt,
+        else => .protocol,
+    };
+}
+
 const cdc_profile = @import("build_options");
 
 comptime {
@@ -3233,7 +3242,7 @@ pub fn lattice_cdc_status_v1(db: ?*lattice_database, status: ?*[56]u8) callconv(
     std.mem.writeInt(u64, out[16..24], low, .little);
     std.mem.writeInt(u64, out[24..32], stored_status.oldest_sequence orelse 0, .little);
     std.mem.writeInt(u64, out[32..40], stored_status.last_sequence, .little);
-    if (store.changefeedHistory() catch return CdcResult.corrupt.code()) |history| {
+    if (store.changefeedHistory() catch |err| return mapCdcHistoryError(err).code()) |history| {
         @memcpy(out[40..56], &history);
     }
     destination.* = out;
@@ -3258,7 +3267,7 @@ pub fn lattice_cdc_anchor_v1(db: ?*lattice_database, at_or_before: u64, anchor: 
     const trees = store.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
     const enabled = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
     const tracking = changefeed_mod.transactionFloor(trees) catch return CdcResult.corrupt.code();
-    const history = store.changefeedHistory() catch return CdcResult.corrupt.code();
+    const history = store.changefeedHistory() catch |err| return mapCdcHistoryError(err).code();
     if (!enabled or tracking == null or history == null) return CdcResult.unenrolled.code();
 
     const found = changefeed_mod.anchorAtOrBefore(trees, at_or_before) catch |err| return mapChangefeedErrorCdc(err).code();
@@ -3286,7 +3295,7 @@ pub fn lattice_cdc_audit_v1(db: ?*lattice_database) callconv(.c) i32 {
     const trees = store.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
     const enabled = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
     const tracking = changefeed_mod.transactionFloor(trees) catch return CdcResult.corrupt.code();
-    const history = store.changefeedHistory() catch return CdcResult.corrupt.code();
+    const history = store.changefeedHistory() catch |err| return mapCdcHistoryError(err).code();
     if (!enabled or tracking == null or history == null) return CdcResult.unenrolled.code();
 
     var quota = cdc_wire.QuotaAllocator.init(global_allocator, cdc_quota_bytes);
@@ -3327,16 +3336,14 @@ pub fn lattice_cdc_verify_v1(db: ?*lattice_database, token: ?*const [106]u8) cal
     const trees = db_handle.db.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
     const anchors = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
 
-    const history = db_handle.db.changefeedHistory() catch |err| switch (err) {
-        error.InvalidRecord => return CdcResult.corrupt.code(),
-        else => return CdcResult.protocol.code(),
-    } orelse return CdcResult.unenrolled.code();
+    const history = db_handle.db.changefeedHistory() catch |err| return mapCdcHistoryError(err).code();
+    const enrolled_history = history orelse return CdcResult.unenrolled.code();
 
     _ = cdc_wire.verifyToken(
         trees,
         global_allocator,
         bytes,
-        history,
+        enrolled_history,
         anchors,
         retention_on,
         cdc_quota_bytes,
@@ -3383,10 +3390,8 @@ pub fn lattice_cdc_read_v1(
     const trees = db_handle.db.streamTreesForStatus() orelse return CdcResult.unenrolled.code();
     const anchors = changefeed_mod.anchorsEnabled(trees) catch return CdcResult.corrupt.code();
 
-    const history = db_handle.db.changefeedHistory() catch |err| switch (err) {
-        error.InvalidRecord => return CdcResult.corrupt.code(),
-        else => return CdcResult.protocol.code(),
-    } orelse return CdcResult.unenrolled.code();
+    const history = db_handle.db.changefeedHistory() catch |err| return mapCdcHistoryError(err).code();
+    const enrolled_history = history orelse return CdcResult.unenrolled.code();
 
     // Verify and read in one critical section: the boundary is checked
     // against the same committed trees the batch is then read from.
@@ -3394,7 +3399,7 @@ pub fn lattice_cdc_read_v1(
         trees,
         global_allocator,
         bytes,
-        history,
+        enrolled_history,
         anchors,
         retention_on,
         cdc_quota_bytes,

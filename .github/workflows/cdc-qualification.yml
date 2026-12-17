@@ -33,6 +33,33 @@ jobs:
           path: ${{ runner.temp }}/g01-${{ github.run_id }}-${{ github.run_attempt }}/receipt
           if-no-files-found: error
 
+  native-linux:
+    name: Native linux-x64
+    needs: controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B scripts/qualification/g01_hosted.py "linux-x64"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-asset-${{ github.run_attempt }}-linux-x64
+          path: ${{ runner.temp }}/g01-${{ github.run_id }}-${{ github.run_attempt }}/asset
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g01-${{ github.run_attempt }}-linux-x64
+          path: ${{ runner.temp }}/g01-${{ github.run_id }}-${{ github.run_attempt }}/receipt
+          if-no-files-found: error
+
   native:
     name: Native ${{ matrix.rid }}
     needs: controls
@@ -42,8 +69,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - rid: linux-x64
-            runner: ubuntu-24.04
           - rid: win-x64
             runner: windows-2025
           - rid: osx-arm64
@@ -72,7 +97,7 @@ jobs:
 
   bindings:
     name: G01 ${{ matrix.cell }}
-    needs: [controls, native]
+    needs: [controls, native-linux]
     if: always() && !cancelled() && needs.controls.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -150,7 +175,7 @@ jobs:
   aggregate:
     runs-on: ubuntu-24.04
     if: always() && !cancelled()
-    needs: [controls, native, bindings, mutations]
+    needs: [controls, native-linux, native, bindings, mutations]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -172,6 +197,7 @@ jobs:
         if: always() && !cancelled()
         env:
           CONTROL_RESULT: ${{ needs.controls.result }}
+          LINUX_RESULT: ${{ needs.native-linux.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           BINDING_RESULT: ${{ needs.bindings.result }}
           MUTATION_RESULT: ${{ needs.mutations.result }}
