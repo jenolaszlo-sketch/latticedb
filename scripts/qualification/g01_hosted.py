@@ -562,6 +562,18 @@ def expectations(name):
     return dict.fromkeys(BINDING_COMMANDS[name]), witness_names
 
 
+def load_adjudication():
+    manifest = load_json(ROOT / "scripts/qualification/g01_legacy_skip_adjudication.json")
+    require(set(manifest) <= set(TARGETS), "adjudication manifest names unknown RIDs")
+    for rid, commands in manifest.items():
+        require(set(commands) <= set(LEGACY_TESTS), f"adjudication for {rid} names unknown legacy commands")
+        for command, skips in commands.items():
+            require(isinstance(skips, list) and len(set(skips)) == len(skips)
+                    and all(isinstance(skip, str) and skip for skip in skips),
+                    f"adjudication for {rid}/{command} is not a unique non-empty string list")
+    return manifest
+
+
 def replay_primary(path, result, name, identity, assets):
     files = result["files"]
 
@@ -590,10 +602,15 @@ def replay_primary(path, result, name, identity, assets):
         artifact("abi-layout.o")
         named_passes(log("t01-run"), T01)
         named_passes(log("h1-run"), H1)
+        adjudication = load_adjudication()
         for command in LEGACY_TESTS:
             counts = zig_regression_report(log(command))
             require(load_json(artifact(f"{command}-cases.json")) == counts, f"{name}: inconsistent regression inventory")
-            require(not counts["skipped"], f"{name}/{command}: skipped legacy tests require adjudication: {counts['skipped']}")
+            observed = sorted(counts["skipped"])
+            sealed = adjudication.get(name, {}).get(command, [])
+            require(observed == sealed,
+                    f"{name}/{command}: legacy test skips differ from the sealed adjudication: "
+                    f"observed {observed} adjudicated {sealed}")
     elif name == "controls":
         require(re.search(r"Ran 14 tests", log("controls")) and re.search(r"^OK\s*$", log("controls"), re.MULTILINE),
                 "qualification rejection controls incomplete")
