@@ -666,3 +666,106 @@ test "G01_H1_METADATA_SIZE" {
     try std.testing.expectError(error.InvalidRecord, db.changefeedHistory());
     std.debug.print("G01_PASS G01_H1_METADATA_SIZE\n", .{});
 }
+
+fn expectFrameHeader(frame: []const u8, sequence: u64, op: u8, node: u64) !void {
+    try std.testing.expectEqual(sequence, std.mem.readInt(u64, frame[0..8], .little));
+    try std.testing.expectEqual(op, frame[8]);
+    try std.testing.expectEqual(node, std.mem.readInt(u64, frame[9..17], .little));
+}
+
+test "G01_T01_MIXED_NET_EFFECTS" {
+    const path = "cdc_bridge_mixed_net.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    const db = try open(path, .keep_all);
+    defer db.close();
+    try enroll(db, HISTORY);
+
+    var writer = try db.beginTransaction(.read_write);
+    const node = try db.createNode(&writer, &.{"N"});
+    try db.setNodeProperty(&writer, node, "state", .{ .int_val = 11 });
+    try db.setNodeProperty(&writer, node, "state", .{ .int_val = 17 });
+    try std.testing.expectError(DatabaseError.NotFound, db.getNodeProperty(node, "state"));
+    try db.commitTransaction(&writer);
+    var first_state = (try db.getNodeProperty(node, "state")).?;
+    defer first_state.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 17), first_state.int_val);
+
+    var bytes: [256]u8 = undefined;
+    const trees = db.streamTreesForStatus().?;
+    const resolver = db.changefeedResolverForCdc();
+    const first = try cdc_wire.readBoundedBatch(std.testing.allocator, trees, resolver, &bytes, 1, 3, cdc_wire.QUOTA_BYTES);
+    try std.testing.expectEqual(@as(u64, 3), first.events);
+    try std.testing.expectEqual(@as(usize, 164), first.used);
+    try expectFrameHeader(bytes[89..], 1, 1, node);
+    try expectFrameHeader(bytes[106..], 2, 3, node);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 'N' }, bytes[123..128]);
+    try expectFrameHeader(bytes[128..], 3, 5, node);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 0, 0, 0, 's', 't', 'a', 't', 'e', 0, 2 }, bytes[145..156]);
+    try std.testing.expectEqual(@as(i64, 17), std.mem.readInt(i64, bytes[156..164], .little));
+
+    var token = origin();
+    token[16] = cdc_wire.TOKEN_ANCHOR;
+    @memcpy(token[17..106], bytes[0..89]);
+    writer = try db.beginTransaction(.read_write);
+    try db.removeNodeLabel(&writer, node, "N");
+    try db.setNodeProperty(&writer, node, "state", .{ .int_val = 18 });
+    try db.setNodeProperty(&writer, node, "state", .{ .int_val = 23 });
+    var before = (try db.getNodeProperty(node, "state")).?;
+    defer before.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 17), before.int_val);
+    try db.commitTransaction(&writer);
+    var after = (try db.getNodeProperty(node, "state")).?;
+    defer after.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 23), after.int_val);
+
+    const boundary = try verify(db, &token);
+    const second = try cdc_wire.readBoundedBatch(std.testing.allocator, trees, resolver, &bytes, boundary.start, 2, cdc_wire.QUOTA_BYTES);
+    try std.testing.expectEqual(@as(u64, 2), second.events);
+    try std.testing.expectEqual(@as(usize, 155), second.used);
+    try expectFrameHeader(bytes[89..], 4, 4, node);
+    try expectFrameHeader(bytes[111..], 5, 5, node);
+    try std.testing.expectEqualSlices(u8, &.{ 5, 0, 0, 0, 's', 't', 'a', 't', 'e', 2 }, bytes[128..138]);
+    try std.testing.expectEqual(@as(i64, 17), std.mem.readInt(i64, bytes[138..146], .little));
+    try std.testing.expectEqual(@as(u8, 2), bytes[146]);
+    try std.testing.expectEqual(@as(i64, 23), std.mem.readInt(i64, bytes[147..155], .little));
+    std.debug.print("G01_PASS G01_T01_MIXED_NET_EFFECTS\n", .{});
+}
+
+test "G01_H1_EXACT_AND_OVER_CAPACITY" {
+    const path = "cdc_bridge_exact_capacity.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    const db = try open(path, .keep_all);
+    defer db.close();
+    try enroll(db, HISTORY);
+    var writer = try db.beginTransaction(.read_write);
+    const node = try db.createNode(&writer, &.{});
+    try db.commitTransaction(&writer);
+    writer = try db.beginTransaction(.read_write);
+    try db.setNodeProperty(&writer, node, "short", .{ .string_val = "1234567" });
+    try db.commitTransaction(&writer);
+    writer = try db.beginTransaction(.read_write);
+    try db.setNodeProperty(&writer, node, "large", .{ .string_val = "12345678" });
+    try db.commitTransaction(&writer);
+
+    const trees = db.streamTreesForStatus().?;
+    const resolver = db.changefeedResolverForCdc();
+    var exact: [128]u8 = undefined;
+    const batch = try cdc_wire.readBoundedBatch(std.testing.allocator, trees, resolver, &exact, 2, 1, cdc_wire.QUOTA_BYTES);
+    try std.testing.expectEqual(@as(usize, 128), batch.used);
+    try std.testing.expectEqual(@as(u64, 1), batch.events);
+    try std.testing.expectError(error.QuotaLimit, cdc_wire.readBoundedBatch(
+        std.testing.allocator,
+        trees,
+        resolver,
+        &exact,
+        3,
+        1,
+        cdc_wire.QUOTA_BYTES,
+    ));
+    var room: [129]u8 = undefined;
+    const larger = try cdc_wire.readBoundedBatch(std.testing.allocator, trees, resolver, &room, 3, 1, cdc_wire.QUOTA_BYTES);
+    try std.testing.expectEqual(@as(usize, 129), larger.used);
+    std.debug.print("G01_PASS G01_H1_EXACT_AND_OVER_CAPACITY\n", .{});
+}

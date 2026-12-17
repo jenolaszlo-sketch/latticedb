@@ -29,7 +29,10 @@ TARGETS = {
                   "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"),
 }
 CDC_EXPORTS = ("info", "enroll", "status", "anchor", "audit", "verify", "read", "trim")
-T01 = ("G01_T01_LEDGER", "G01_T01_STALE_ANCHOR", "G01_T01_TRIM_CUTS", "G01_H1_ALLOCATIONS", "G01_H1_METADATA_SIZE")
+T01 = (
+    "G01_T01_LEDGER", "G01_T01_STALE_ANCHOR", "G01_T01_TRIM_CUTS", "G01_T01_MIXED_NET_EFFECTS",
+    "G01_H1_ALLOCATIONS", "G01_H1_METADATA_SIZE", "G01_H1_EXACT_AND_OVER_CAPACITY",
+)
 H1 = ("G01_H1_ENROLLMENT_SYNC_CUTS", "G01_H1_ACKNOWLEDGED_COMMIT_REOPEN")
 C_CASES = tuple("C_ABI_" + key for key in (
     "info", "managed_fresh_default", "null_arguments", "enroll_and_identity", "read_against_a_ledger", "limits",
@@ -63,7 +66,7 @@ TS_CASES = (
     "read bounds outside the contract report SIZE, not a failure",
     "a trimmed prefix is a gap, and trim is busy during a write",
 )
-NATIVE_COMMANDS = ("zig-version", "format", "managed-build", "managed-fast-build", "c-layout", "legacy-build", "unit", "integration",
+NATIVE_COMMANDS = ("zig-version", "format", "managed-build", "managed-fast-build", "managed-fast-repeat", "c-layout", "legacy-build", "unit", "integration",
                    "crash", "fuzz", "t01-build", "t01-run", "h1-build", "h1-run")
 BINDING_COMMANDS = {
     "cabi": ("cc-version", "c-compile", "c-abi"),
@@ -275,6 +278,20 @@ def run_native(cell, work, assets, observed):
         "abiSha256": sha(fast / "abi.json"),
     })
     verify_asset(fast, cell.identity, rid, "ReleaseFast")
+    repeat_prefix = work / "managed-fast-repeat"
+    repeat_env = env | {
+        "ZIG_GLOBAL_CACHE_DIR": str(work / "repeat-global-cache"),
+        "ZIG_LOCAL_CACHE_DIR": str(work / "repeat-local-cache"),
+    }
+    cell.execute("managed-fast-repeat", [zig, "build", "shared", "--prefix", repeat_prefix,
+                 *flags_for(rid, "ReleaseFast"), f"-Dcdc-build-id={fast_id}"], environment=repeat_env)
+    repeat_library = repeat_prefix / ("bin" if rid == "win-x64" else "lib") / filename
+    repeated = probe(repeat_library, fast_id)
+    put_json(cell.path / "repeat-build.json", {
+        "rid": rid, "buildId": fast_id, "firstSha256": fast_metadata["librarySha256"],
+        "repeatSha256": repeated["librarySha256"], "separateCaches": True,
+    })
+    cell.attach("repeat-build.json")
     for profile, directory in (("managed-safe", assets), ("managed-fast", fast)):
         for material in ("build-input.json", "abi.json", "asset.json"):
             name = f"{profile}-{material}"
@@ -526,7 +543,12 @@ def replay_primary(path, result, name, identity, assets):
     if name in TARGETS:
         directory = assets / f"native-asset-{identity['attempt']}-{name}"
         verify_asset(directory, identity, name)
-        verify_asset(directory / "release-fast", identity, name, "ReleaseFast")
+        fast_library, fast_id = verify_asset(directory / "release-fast", identity, name, "ReleaseFast")
+        repeat = load_json(artifact("repeat-build.json"))
+        require(repeat == {
+            "rid": name, "buildId": fast_id, "firstSha256": sha(fast_library),
+            "repeatSha256": sha(fast_library), "separateCaches": True,
+        }, f"{name}: repeat build mismatch or missing comparison")
         for profile, source in (("managed-safe", directory), ("managed-fast", directory / "release-fast")):
             for filename in ("build-input.json", "abi.json", "asset.json"):
                 require(sha(artifact(f"{profile}-{filename}")) == sha(source / filename),

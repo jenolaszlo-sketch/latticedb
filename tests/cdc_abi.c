@@ -701,6 +701,7 @@ static void test_read_only_handle(void) {
     uint64_t removed = UINT64_MAX;
     check_eq(lattice_cdc_trim_v1(reader, &removed), CDC_READ_ONLY, "a reader cannot trim");
     check_u64(removed, 0, "a rejected trim clears its scalar output");
+    check_eq(lattice_cdc_trim_v1(reader, NULL), CDC_ARGUMENT, "trim requires its scalar output");
 
     lattice_close(reader);
     remove_file(path);

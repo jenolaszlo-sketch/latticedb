@@ -135,7 +135,7 @@ jobs:
         if: matrix.cell == 'go'
         with:
           go-version-file: bindings/go/go.mod
-          cache-dependency-path: bindings/go/go.sum
+          cache: false
       - uses: actions/setup-java@v4
         if: matrix.cell == 'java'
         with:

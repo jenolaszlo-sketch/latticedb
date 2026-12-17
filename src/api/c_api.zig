@@ -3424,7 +3424,8 @@ pub fn lattice_cdc_read_v1(
 /// Delegates to `lattice_changefeed_trim`'s existing storage behavior, so
 /// the two cannot disagree about what trimming means.
 pub fn lattice_cdc_trim_v1(db: ?*lattice_database, removed: ?*u64) callconv(.c) i32 {
-    if (removed) |out| out.* = 0;
+    const out = removed orelse return CdcResult.argument.code();
+    out.* = 0;
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
     defer releaseDb(db_handle);
 
@@ -3434,7 +3435,7 @@ pub fn lattice_cdc_trim_v1(db: ?*lattice_database, removed: ?*u64) callconv(.c) 
     if (active != .ok) return if (active == .err_io) CdcResult.io.code() else CdcResult.argument.code();
 
     const dropped = db_handle.db.trimChangefeed() catch |err| return mapDatabaseErrorCdc(err).code();
-    if (removed) |out| out.* = dropped;
+    out.* = dropped;
     return CdcResult.ok.code();
 }
 

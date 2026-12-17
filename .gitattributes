@@ -4,3 +4,4 @@ tests/integration/lcf_changefeed_golden.txt text eol=lf
 
 # Zig's format check compares canonical LF source on every runner.
 *.zig text eol=lf
+*.zon text eol=lf

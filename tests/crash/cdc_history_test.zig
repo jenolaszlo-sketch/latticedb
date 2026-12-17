@@ -13,7 +13,13 @@ const path = "cdc";
 fn open(fs: *fault.FaultVfs, create: bool) !*Database {
     return Database.openWithVfs(allocator, path, .{
         .create = create,
-        .config = .{ .enable_fts = false, .auto_checkpoint = null, .changefeed_retention = .keep_all },
+        .config = .{
+            .enable_fts = false,
+            .enable_vector = false,
+            .buffer_pool_size = 1024 * 1024,
+            .auto_checkpoint = null,
+            .changefeed_retention = .keep_all,
+        },
     }, fs.vfs());
 }
 
