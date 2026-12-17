@@ -1651,6 +1651,7 @@ pub const TransactionReadError = Error || error{
 /// — which walks the same transactions but reports its own outcome domain —
 /// sees the walk's exact failures rather than a subset of them.
 pub const WalkError = Error || error{
+    InvalidPosition,
     InvalidPositionOrBatch,
     BatchTooLarge,
 };
@@ -1761,7 +1762,7 @@ pub const TransactionWalk = struct {
             self.at_end = true;
             return null;
         }
-        if (event.commit_ms == null and self.seen == 0) return error.InvalidPositionOrBatch;
+        if (event.commit_ms == null and self.seen == 0) return error.InvalidPosition;
         if (self.seen == self.max_events) return error.BatchTooLarge;
 
         const out = TransactionEvent{ .sequence = item.sequence, .bytes = item.value };

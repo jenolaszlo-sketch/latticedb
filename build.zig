@@ -648,6 +648,24 @@ pub fn build(b: *std.Build) void {
     const fuzz_tests = b.addTest(.{
         .root_module = fuzz_module,
     });
+
+    // Install the existing regression binaries for named execution evidence.
+    // These are the same test artifacts used by the normal build steps.
+    const qualification_regressions = b.step("g01-legacy-tests", "Install historical regression witnesses");
+    for ([_]struct { name: []const u8, artifact: *std.Build.Step.Compile }{
+        .{ .name = "unit", .artifact = unit_tests },
+        .{ .name = "library-unit", .artifact = lib_tests },
+        .{ .name = "cli-args", .artifact = cli_args_tests },
+        .{ .name = "cli-keys", .artifact = cli_key_tests },
+        .{ .name = "cli-main", .artifact = cli_main_tests },
+        .{ .name = "integration", .artifact = integration_tests },
+        .{ .name = "crash", .artifact = crash_tests },
+        .{ .name = "fuzz", .artifact = fuzz_tests },
+    }) |witness| {
+        const name = b.fmt("g01-legacy-{s}{s}", .{ witness.name, if (target.result.os.tag == .windows) ".exe" else "" });
+        const install = b.addInstallFileWithDir(witness.artifact.getEmittedBin(), .bin, name);
+        qualification_regressions.dependOn(&install.step);
+    }
     const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
     if (b.args) |args| {
         run_fuzz_tests.addArgs(args);

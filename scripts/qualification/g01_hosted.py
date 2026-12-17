@@ -66,15 +66,18 @@ TS_CASES = (
     "read bounds outside the contract report SIZE, not a failure",
     "a trimmed prefix is a gap, and trim is busy during a write",
 )
-NATIVE_COMMANDS = ("zig-version", "format", "managed-build", "managed-fast-build", "managed-fast-repeat", "c-layout", "legacy-build", "unit", "integration",
-                   "crash", "fuzz", "t01-build", "t01-run", "h1-build", "h1-run")
+LEGACY_TESTS = ("unit", "library-unit", "cli-args", "cli-keys", "cli-main", "integration", "crash", "fuzz")
+NATIVE_COMMANDS = (
+    "zig-version", "format", "managed-build", "managed-fast-build", "managed-fast-repeat", "c-layout",
+    "legacy-build", "t01-build", "t01-run", "h1-build", "h1-run", "legacy-test-build", *LEGACY_TESTS,
+)
 BINDING_COMMANDS = {
     "cabi": ("cc-version", "c-compile", "c-abi"),
     "python-3.9": ("python-version", "python-install", "python-cdc", "python-regression"),
     "python-3.11": ("python-version", "python-install", "python-cdc", "python-regression", "ruff", "mypy"),
     "python-3.12": ("python-version", "python-install", "python-cdc", "python-regression"),
     "typescript": ("node-version", "npm-install", "typescript-build", "typescript-regression", "typescript-cdc"),
-    "go": ("go-version", "go"),
+    "go": ("go-version", "go", "go-cdc-link"),
     "java": ("java-version", "java"),
 }
 PY_CELLS = tuple(name for name in BINDING_COMMANDS if name.startswith("python-"))
@@ -320,9 +323,34 @@ def run_native(cell, work, assets, observed):
         output = cell.execute(f"{label}-run", [executable], directory=work, environment=env)
         observed.update(named_passes(output, required))
 
-    for name in ("unit", "integration", "crash", "fuzz"):
-        step = {"unit": "test", "integration": "integration-test", "crash": "crash-test"}.get(name, "fuzz")
-        cell.execute(name, [zig, "build", step, *legacy, "--test-timeout", "10m", "--summary", "all"], environment=env)
+    cell.execute("legacy-test-build", [zig, "build", "g01-legacy-tests", "--prefix", legacy_prefix, *legacy],
+                 environment=env)
+    for name in LEGACY_TESTS:
+        executable = legacy_prefix / "bin" / (f"g01-legacy-{name}" + (".exe" if rid == "win-x64" else ""))
+        output = cell.execute(name, [executable], directory=ROOT, environment=env)
+        counts = zig_regression_report(output)
+        put_json(cell.path / f"{name}-cases.json", counts)
+        cell.attach(f"{name}-cases.json")
+
+
+def zig_regression_report(output):
+    discovered = re.findall(r"^(\d+)/(\d+) ([^\r\n]+?)\.\.\.", output, re.MULTILINE)
+    require(discovered, "Zig test inventory missing")
+    count = len(discovered)
+    require(all(int(index) == number and int(total) == count
+                for number, (index, total, _) in enumerate(discovered, 1)), "incomplete Zig test inventory")
+    names = [name for _, _, name in discovered]
+    require(len(set(names)) == count, "duplicate Zig test identifier")
+    skipped = re.findall(r"^\d+/\d+ ([^\r\n]+?)\.\.\.SKIP\s*$", output, re.MULTILINE)
+    complete = re.search(r"^All (\d+) tests passed\.$", output, re.MULTILINE)
+    if complete:
+        require(int(complete[1]) == count and not skipped, "incorrect Zig all-pass result")
+    else:
+        summary = re.search(r"^(\d+) passed; (\d+) skipped; (\d+) failed\.$", output, re.MULTILINE)
+        require(summary and int(summary[3]) == 0 and int(summary[1]) > 0 and
+                int(summary[2]) == len(skipped) and int(summary[1]) + len(skipped) == count,
+                "Zig pass and skip results are incomplete")
+    return {"discovered": names, "skipped": skipped}
 
 
 def junit(path, required=()):
@@ -422,6 +450,10 @@ def run_binding(cell, work, assets, observed):
         output = cell.execute("go", ["go", "test", "-json", "-count=1", "-tags", "repolocal", "./..."],
                               directory=ROOT / "bindings/go", environment=compatibility_env | {"CGO_LDFLAGS": f"-L{legacy} -Wl,-rpath,{legacy}"})
         go_report(output)
+        cdc_output = cell.execute("go-cdc-link", ["go", "test", "-json", "-count=1", "-tags",
+                                  "repolocal,lattice_cdc", "-run", "^TestManagedCdcBuildID$", "./internal/cgo"],
+                                  directory=ROOT / "bindings/go", environment=library_env)
+        go_report(cdc_output, "TestManagedCdcBuildID")
     elif name == "java":
         cell.execute("java-version", ["java", "-version"])
         directory = ROOT / "bindings/java"
@@ -558,10 +590,10 @@ def replay_primary(path, result, name, identity, assets):
         artifact("abi-layout.o")
         named_passes(log("t01-run"), T01)
         named_passes(log("h1-run"), H1)
-        for command in ("unit", "integration", "crash", "fuzz"):
-            summary = re.search(r"\b(\d+)/(\d+) tests passed\b", log(command))
-            require(summary and int(summary[1]) > 0 and summary[1] == summary[2],
-                    f"{name}: {command} has no complete positive execution summary")
+        for command in LEGACY_TESTS:
+            counts = zig_regression_report(log(command))
+            require(load_json(artifact(f"{command}-cases.json")) == counts, f"{name}: inconsistent regression inventory")
+            require(not counts["skipped"], f"{name}/{command}: skipped legacy tests require adjudication: {counts['skipped']}")
     elif name == "controls":
         require(re.search(r"Ran 14 tests", log("controls")) and re.search(r"^OK\s*$", log("controls"), re.MULTILINE),
                 "qualification rejection controls incomplete")
@@ -594,6 +626,7 @@ def replay_primary(path, result, name, identity, assets):
             jest_report(artifact("typescript-regression.json"), ())
         elif name == "go":
             go_report(log("go"))
+            go_report(log("go-cdc-link"), "TestManagedCdcBuildID")
         elif name == "java":
             reports = [file for file in files if re.fullmatch(r"java-\d+\.xml", file)]
             require(reports, "missing required Surefire primary evidence")
@@ -601,7 +634,7 @@ def replay_primary(path, result, name, identity, assets):
                 junit(artifact(file))
 
 
-def go_report(output):
+def go_report(output, required=None):
     events = [json.loads(line) for line in output.splitlines() if line.strip()]
     require(events and not any(event.get("Action") == "fail" for event in events), "Go failed or missing")
     started = {(event.get("Package"), event["Test"]) for event in events
@@ -609,6 +642,8 @@ def go_report(output):
     terminal = {(event.get("Package"), event["Test"]) for event in events
                 if event.get("Action") == "pass" and "Test" in event}
     require(started and terminal == started, "Go test missing or skipped")
+    if required:
+        require({name for _, name in terminal} == {required}, "Go managed build-ID witness absent")
 
 
 def check_aggregate(base, assets, identity, result_path):

@@ -498,10 +498,8 @@ func (db *DB) CdcAudit() error {
 // nonzero position must match the stored anchor exactly, recomputed from stored
 // events. UINT64_MAX is not a position; use CdcAnchor to obtain one.
 //
-// Result codes: CdcResultOK, CdcResultEmpty when the boundary verifies but no
-// transaction follows it, as an origin boundary on an empty enrolled history
-// does, and the code for whatever the check found: CdcResultUnenrolled,
-// CdcResultGap, CdcResultMissingAnchor, CdcResultMismatch and the rest.
+// A verified boundary returns OK even at the tail. Only CdcRead reports EMPTY.
+// Verification failures retain their native CDC result code.
 func (db *DB) CdcVerify(token CdcToken) error {
 	if db == nil || db.raw == nil {
 		return ErrDatabaseClosed
