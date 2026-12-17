@@ -21,6 +21,7 @@ const NULL_PAGE = types.NULL_PAGE;
 
 // Storage layer
 const vfs_mod = lattice.storage.vfs;
+const build_options = @import("build_options");
 const PosixVfs = vfs_mod.PosixVfs;
 const memory_vfs_mod = lattice.storage.memory_vfs;
 const overlay_vfs_mod = lattice.storage.overlay_vfs;
@@ -6160,8 +6161,8 @@ pub const Database = struct {
     /// without comparing digests it cannot compute. It is stored last,
     /// because the identity record is the commit point of enrollment: an
     /// interrupt before it leaves a store with the flags but no identity, and
-    /// every later check refuses such an unenrolled store rather than
-    /// reading it, while a later enrollment completes it.
+    /// CDC operations refuse such an unenrolled store. The caller must
+    /// quarantine incomplete provisioning and use a fresh database.
     ///
     /// Only a writable, quiescent, unenrolled database with no retained
     /// events may enroll; `enableAnchors` enforces the rest. A second
@@ -6173,6 +6174,9 @@ pub const Database = struct {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (self.failed) return DatabaseError.IoError;
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        if (self.changefeed_retention == .off) return DatabaseError.ChangefeedOff;
+        if (self.vfs == .memory or self.wal == null or !self.page_manager.holds_lock)
+            return DatabaseError.InvalidArgument;
         const zero = [_]u8{0} ** 16;
         if (std.mem.eql(u8, &history, &zero)) return changefeed_mod.Error.InvalidRecord;
 
@@ -6190,12 +6194,15 @@ pub const Database = struct {
         }
 
         const trees = try self.streamTreesForWrite();
-        // Flags first, identity last: the identity record commits the
-        // enrollment, so a failure before it leaves the store unenrolled —
-        // which every later check refuses — rather than half-enrolled.
-        changefeed_mod.enableTransactionReads(trees) catch |err| return mapChangefeedError(err);
-        changefeed_mod.enableAnchors(trees) catch |err| return err;
-        changefeed_mod.setCdcHistory(trees, history) catch |err| return err;
+        if ((try changefeed_mod.transactionFloor(trees)) != null or try changefeed_mod.anchorsEnabled(trees))
+            return changefeed_mod.Error.TrackingUnavailable;
+        if (try changefeed_mod.lastSequence(trees) != 0)
+            return changefeed_mod.Error.HistoryGap;
+        // These helpers persist their own transitions. The identity is
+        // published last, after both tracking and anchors are durable.
+        try self.enableChangeTransactions();
+        try self.enableChangefeedAnchors();
+        try changefeed_mod.setCdcHistory(trees, history);
 
         try self.sync();
         self.page_manager.sync() catch return DatabaseError.IoError;
@@ -6285,7 +6292,9 @@ pub const Database = struct {
 
         var wanted = options.config.changefeed_retention;
         if (wanted == null and is_new) {
-            if (std.c.getenv("LATTICE_CHANGEFEED_RETENTION")) |value| {
+            if (build_options.managed_cdc) {
+                wanted = .off;
+            } else if (std.c.getenv("LATTICE_CHANGEFEED_RETENTION")) |value| {
                 wanted = changefeed_mod.Retention.parse(std.mem.span(value));
             }
         }

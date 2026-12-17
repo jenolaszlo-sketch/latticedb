@@ -80,6 +80,7 @@ static lattice_database *open_db(const char *path) {
     options.struct_size = sizeof(options);
     options.create = true;
     options.enable_wal = true;
+    options.lock = true;
     options.cache_size_mb = 32;
     options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_ALL;
     lattice_error rc = lattice_open_v5(path, &options, &db);
@@ -289,6 +290,17 @@ static void test_null_arguments(void) {
     for (int i = 0; i < 56; i++) if (status[i] != 0xAB) untouched = 0;
     check(untouched, "a rejected status call leaves the caller's buffer alone");
 
+    uint8_t anchor[89], frame[128];
+    memset(anchor, 0xAC, sizeof(anchor));
+    check_eq(lattice_cdc_anchor_v1(NULL, 0, anchor), CDC_ARGUMENT, "anchor rejects a null database");
+    for (size_t i = 0; i < sizeof(anchor); ++i) {
+        check_eq(anchor[i], 0xAC, "rejected anchor preserves buffer");
+    }
+    uint64_t used = UINT64_MAX;
+    check_eq(lattice_cdc_read_v1(NULL, NULL, 1, frame, sizeof(frame), &used), CDC_ARGUMENT,
+             "a null token rejects the read");
+    check_u64(used, 0, "a rejected read clears its scalar output");
+
     check_eq(lattice_cdc_audit_v1(NULL), CDC_ARGUMENT, "audit rejects a null database");
 
     uint8_t token[106];
@@ -426,7 +438,7 @@ static void test_read_against_a_ledger(void) {
     int rc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &tail_used);
     check_eq(rc, CDC_EMPTY, "the tail reads EMPTY");
     check_u64(tail_used, 0, "the tail writes nothing");
-    check_eq(lattice_cdc_verify_v1(db, token), CDC_EMPTY, "the verifier agrees the tail is the tail");
+    check_eq(lattice_cdc_verify_v1(db, token), CDC_OK, "the verifier accepts a valid tail boundary");
 
     lattice_close(db);
     remove_file(path);
@@ -511,7 +523,7 @@ static void test_anchor_and_verify(void) {
         check_u64(le64(at + 9), boundaries[i] + (i == 1 ? 0 : (i == 0 ? 1 : 2)), "the anchor's last sequence matches");
         uint8_t token[106];
         make_token(history, at, token);
-        check_eq(lattice_cdc_verify_v1(db, token), i == 2 ? CDC_EMPTY : CDC_OK,
+        check_eq(lattice_cdc_verify_v1(db, token), CDC_OK,
                  "each exact boundary verifies");
         if (i < 2) {
             uint64_t used = 0;
@@ -565,6 +577,7 @@ static void test_audit_and_trim(void) {
     options.struct_size = sizeof(options);
     options.create = true;
     options.enable_wal = true;
+    options.lock = true;
     options.cache_size_mb = 32;
     options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_LAST;
     options.changefeed_retention_value = 4;
@@ -602,7 +615,7 @@ static void test_audit_and_trim(void) {
     uint8_t at[89];
     check_eq(lattice_cdc_anchor_v1(db, UINT64_MAX, at), CDC_OK, "the retained boundary is still found");
     make_token(history, at, token);
-    check_eq(lattice_cdc_verify_v1(db, token), CDC_EMPTY, "the retained boundary is the tail");
+    check_eq(lattice_cdc_verify_v1(db, token), CDC_OK, "the retained tail boundary verifies");
 
     static uint8_t buffer[1 << 20];
     uint64_t used = 0;
@@ -625,6 +638,7 @@ static void test_disabled_feed(void) {
     options.struct_size = sizeof(options);
     options.create = true;
     options.enable_wal = true;
+    options.lock = true;
     options.cache_size_mb = 32;
     options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_OFF;
     lattice_error rc = lattice_open_v5(path, &options, &db);
@@ -632,7 +646,7 @@ static void test_disabled_feed(void) {
 
     uint8_t history[16];
     memcpy(history, HISTORY, 16);
-    check_eq(lattice_cdc_enroll_v1(db, history), CDC_OK, "enrollment on a disabled feed succeeds");
+    check_eq(lattice_cdc_enroll_v1(db, history), CDC_DISABLED, "enrollment refuses a disabled feed");
 
     uint8_t status[56];
     memset(status, 0, sizeof(status));
@@ -665,6 +679,7 @@ static void test_read_only_handle(void) {
     options.create = false;
     options.read_only = true;
     options.enable_wal = true;
+    options.lock = true;
     options.cache_size_mb = 32;
     lattice_error rc = lattice_open_v5(path, &options, &reader);
     if (rc != LATTICE_OK) { fprintf(stderr, "read-only open failed: %d\n", (int)rc); exit(2); }
@@ -673,24 +688,36 @@ static void test_read_only_handle(void) {
     memcpy(other, HISTORY, 16);
     other[0] ^= 0x01;
     check_eq(lattice_cdc_enroll_v1(reader, other), CDC_READ_ONLY, "a reader cannot enroll");
-    check_eq(lattice_cdc_trim_v1(reader, NULL), CDC_READ_ONLY, "a reader cannot trim");
+    uint64_t removed = UINT64_MAX;
+    check_eq(lattice_cdc_trim_v1(reader, &removed), CDC_READ_ONLY, "a reader cannot trim");
+    check_u64(removed, 0, "a rejected trim clears its scalar output");
 
     lattice_close(reader);
     remove_file(path);
 }
 
+#define RUN_CASE(name) do { \
+    const int initial_checks = checks; \
+    const int initial_failures = failures; \
+    test_##name(); \
+    if (checks > initial_checks && failures == initial_failures) \
+        printf("G01_PASS C_ABI_" #name "\n"); \
+    else \
+        printf("G01_FAIL C_ABI_" #name "\n"); \
+} while (0)
+
 int main(void) {
     printf("cdc_abi: exercising the v1 C ABI against isolated fixtures\n");
 
-    test_info();
-    test_null_arguments();
-    test_enroll_and_identity();
-    test_read_against_a_ledger();
-    test_limits();
-    test_anchor_and_verify();
-    test_audit_and_trim();
-    test_disabled_feed();
-    test_read_only_handle();
+    RUN_CASE(info);
+    RUN_CASE(null_arguments);
+    RUN_CASE(enroll_and_identity);
+    RUN_CASE(read_against_a_ledger);
+    RUN_CASE(limits);
+    RUN_CASE(anchor_and_verify);
+    RUN_CASE(audit_and_trim);
+    RUN_CASE(disabled_feed);
+    RUN_CASE(read_only_handle);
 
     printf("cdc_abi: %d checks, %d failures\n", checks, failures);
     if (failures != 0) {

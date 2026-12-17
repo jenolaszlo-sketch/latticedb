@@ -14,8 +14,19 @@ pub fn build(b: *std.Build) void {
         "managed-cdc",
         "build the separately tested managed CDC bridge profile (the lattice_cdc_*_v1 exports)",
     ) orelse false;
+    const requested_id = b.option([]const u8, "cdc-build-id", "SHA-256 of the canonical CDC build-input manifest");
+    var cdc_build_id = [_]u8{0} ** 32;
+    if (managed_cdc) {
+        const hex = requested_id orelse @panic("managed-cdc requires -Dcdc-build-id");
+        if (hex.len != 64) @panic("cdc-build-id must contain 64 hexadecimal digits");
+        _ = std.fmt.hexToBytes(&cdc_build_id, hex) catch @panic("invalid cdc-build-id");
+        if (std.mem.allEqual(u8, &cdc_build_id, 0)) @panic("empty cdc-build-id");
+    } else if (requested_id != null) {
+        @panic("cdc-build-id requires managed-cdc");
+    }
     const profile_options = b.addOptions();
     profile_options.addOption(bool, "managed_cdc", managed_cdc);
+    profile_options.addOption([32]u8, "cdc_build_id", cdc_build_id);
 
     const compat_module = b.createModule(.{
         .root_source_file = b.path("src/compat.zig"),
@@ -61,6 +72,7 @@ pub fn build(b: *std.Build) void {
     });
     shared_lib_module.addImport("lattice", shared_lib_module);
     shared_lib_module.addImport("compat", compat_module);
+    shared_lib_module.addOptions("build_options", profile_options);
     shared_lib_module.link_libc = true;
 
     // Shared library — link libc for proper TLS and dlopen() compatibility on Linux
@@ -127,6 +139,7 @@ pub fn build(b: *std.Build) void {
     // Add self-import for tests
     lib_test_module.addImport("lattice", lib_test_module);
     lib_test_module.addImport("compat", compat_module);
+    lib_test_module.addOptions("build_options", profile_options);
     lib_test_module.link_libc = true;
 
     // Library tests (tests within src/)
@@ -256,13 +269,32 @@ pub fn build(b: *std.Build) void {
         },
     });
     integration_test_module.addImport("compat", compat_module);
-    integration_test_module.addOptions("build_options", profile_options);
     integration_test_module.link_libc = true;
 
     // The CLI tests run the built binary, so they are handed its path.
     const integration_options = b.addOptions();
     integration_options.addOptionPath("cli_path", cli.getEmittedBin());
     integration_test_module.addOptions("build_options", integration_options);
+
+    // Expose the two CDC witness binaries for qualification. Invoking them
+    // directly preserves the runner's executed-test diagnostics.
+    for ([_][2][]const u8{
+        .{ "g01-t01", "tests/integration/cdc_bridge_test.zig" },
+        .{ "g01-h1", "tests/crash/cdc_history_test.zig" },
+    }) |witness| {
+        const module = b.createModule(.{
+            .root_source_file = b.path(witness[1]),
+            .target = target,
+            .optimize = optimize,
+        });
+        module.addImport("lattice", lib_module);
+        module.addImport("compat", compat_module);
+        module.link_libc = true;
+        const test_binary = b.addTest(.{ .name = witness[0], .root_module = module });
+        const filename = b.fmt("{s}{s}", .{ witness[0], if (target.result.os.tag == .windows) ".exe" else "" });
+        const install = b.addInstallFileWithDir(test_binary.getEmittedBin(), .bin, filename);
+        b.step(witness[0], "Build the registered CDC witness executable").dependOn(&install.step);
+    }
 
     // Integration tests
     const integration_tests = b.addTest(.{
@@ -335,6 +367,7 @@ pub fn build(b: *std.Build) void {
     });
     bench_lib_module.addImport("lattice", bench_lib_module);
     bench_lib_module.addImport("compat", compat_module);
+    bench_lib_module.addOptions("build_options", profile_options);
     bench_lib_module.link_libc = true;
 
     // Benchmark module - imports the library module

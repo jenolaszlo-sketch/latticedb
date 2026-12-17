@@ -164,7 +164,7 @@ class TestCdcTokens:
 
 class TestCdcBridge:
     def _enrolled(self, tmp_path):
-        db = Database(tmp_path / "cdc.db", create=True)
+        db = Database(tmp_path / "cdc.db", create=True, changefeed_retention="all")
         db.open()
         cdc_enroll(_handle(db), IDENTITY)
         return db

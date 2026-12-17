@@ -1884,18 +1884,18 @@ pub const Parser = struct {
 
     const Precedence = enum(u8) {
         none,
-        or_,        // OR
-        xor,        // XOR
-        and_,       // AND
-        not,        // NOT (prefix)
-        equality,   // = <> IN CONTAINS STARTS WITH ENDS WITH
+        or_, // OR
+        xor, // XOR
+        and_, // AND
+        not, // NOT (prefix)
+        equality, // = <> IN CONTAINS STARTS WITH ENDS WITH
         comparison, // < <= > >= <=> @@
-        term,       // + -
-        factor,     // * / %
-        power,      // ^
-        unary,      // - + (prefix)
-        call,       // ()
-        primary,    // . (property access)
+        term, // + -
+        factor, // * / %
+        power, // ^
+        unary, // - + (prefix)
+        call, // ()
+        primary, // . (property access)
     };
 
     fn parseExpression(self: *Self) ?*ast.Expression {

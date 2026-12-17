@@ -2162,10 +2162,9 @@ def cdc_verify(db: Any, token: Any) -> None:
     must match the stored anchor exactly. UINT64_MAX is not a position; use
     :func:`cdc_anchor` to obtain one.
 
-    Result codes: 0 OK; 1 EMPTY when the boundary verifies but no transaction
-    follows it, as an origin boundary on an empty enrolled history does; and
-    the negative code for whatever the check found: -4 UNENROLLED, -5 GAP,
-    -8 MISSING_ANCHOR, -9 MISMATCH and the rest.
+    Returns normally for an accepted boundary, including the tail. Only
+    the read operation returns EMPTY. Verification failures raise the
+    corresponding CDC exception.
     """
     lib = get_lib()
     _cdc_require(lib, "_has_cdc_verify_v1", "lattice_cdc_verify_v1")
@@ -2173,6 +2172,8 @@ def cdc_verify(db: Any, token: Any) -> None:
         _cdc_fixed(token, CDC_TOKEN_SIZE, "token")
     )
     code = lib._lib.lattice_cdc_verify_v1(db, record)
+    if code > CDC_OK:
+        check_cdc_result(CDC_PROTOCOL, "lattice_cdc_verify_v1")
     check_cdc_result(code, "lattice_cdc_verify_v1")
 
 

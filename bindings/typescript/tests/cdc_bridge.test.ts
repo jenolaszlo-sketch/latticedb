@@ -74,7 +74,7 @@ function hasCdc(): boolean {
 
 /** Open a database and reach for its handle, as the bridge takes it. */
 async function openHandle(dir: string, name: string): Promise<{ db: Database; handle: unknown }> {
-  const db = new Database(path.join(dir, name), { create: true });
+  const db = new Database(path.join(dir, name), { create: true, changefeedRetention: 'all' });
   await db.open();
   const handle = (db as unknown as { dbHandle: unknown }).dbHandle;
   return { db, handle };
@@ -84,7 +84,7 @@ async function openHandle(dir: string, name: string): Promise<{ db: Database; ha
 async function commitNodes(db: Database, count: number): Promise<void> {
   for (let i = 0; i < count; i++) {
     await db.write(async (txn) => {
-      await txn.createNode({ labels: ['N'], properties: { name: `node ${i}` } });
+      await txn.createNode({ labels: ['N'] });
     });
   }
 }
@@ -123,7 +123,7 @@ function decodeAnchor(anchor: Buffer): {
 
 describe('the CDC bridge contract, without a native library', () => {
   test('every result code is its own number and its own name', () => {
-    const expected: Array<[CdcResultCode, string]> = [
+    const expected: Array<[CdcResultCode, keyof typeof CdcResultCode]> = [
       [CdcResultCode.Ok, 'Ok'],
       [CdcResultCode.Empty, 'Empty'],
       [CdcResultCode.None, 'None'],
@@ -145,7 +145,7 @@ describe('the CDC bridge contract, without a native library', () => {
       [CdcResultCode.Protocol, 'Protocol'],
     ];
     for (const [code, name] of expected) {
-      expect(code).toBe(expected.find(([c]) => c === code)?.[0]);
+      expect(CdcResultCode[code]).toBe(name);
       expect(CdcResultCode[name]).toBe(code);
     }
     // One name per code, and none of them shares a number.
@@ -188,7 +188,9 @@ describeIfNative('the versioned CDC bridge', () => {
   });
 
   test('info reports every v1 capability bit and no reserved bit', async () => {
-    if (!hasCdc()) return;
+    const available = hasCdc();
+    if (process.env.LATTICE_REQUIRE_CDC === '1') expect(available).toBe(true);
+    if (!available) return;
     const bindings = cdc();
     const bits = Buffer.alloc(8);
     const buildId = Buffer.alloc(CDC_BUILD_ID_SIZE);
@@ -201,7 +203,9 @@ describeIfNative('the versioned CDC bridge', () => {
   });
 
   test('enroll describes a fresh history, then reads one transaction', async () => {
-    if (!hasCdc()) return;
+    const available = hasCdc();
+    if (process.env.LATTICE_REQUIRE_CDC === '1') expect(available).toBe(true);
+    if (!available) return;
     const bindings = cdc();
     const { db, handle } = await openHandle(dir, 'read.db');
     try {
@@ -238,9 +242,10 @@ describeIfNative('the versioned CDC bridge', () => {
       // The first frame is the anchor, then sequence u64 LE and op u8.
       const anchor = dst.subarray(0, CDC_ANCHOR_SIZE);
       const record = decodeAnchor(anchor);
-      expect(record.version).toBeGreaterThanOrEqual(1);
-      expect(record.last).toBeGreaterThanOrEqual(record.first);
-      expect(record.count).toBeGreaterThanOrEqual(BigInt(1));
+      expect(record.version).toBe(2);
+      expect(record.first).toBe(BigInt(1));
+      expect(record.last).toBe(BigInt(2));
+      expect(record.count).toBe(BigInt(2));
       expect(dst.readBigUInt64LE(CDC_ANCHOR_SIZE)).toBe(record.first);
       expect(dst.readUInt8(CDC_ANCHOR_SIZE + 8)).toBe(1); // node_insert, no text
 
@@ -283,7 +288,9 @@ describeIfNative('the versioned CDC bridge', () => {
   });
 
   test('read bounds outside the contract report SIZE, not a failure', async () => {
-    if (!hasCdc()) return;
+    const available = hasCdc();
+    if (process.env.LATTICE_REQUIRE_CDC === '1') expect(available).toBe(true);
+    if (!available) return;
     const bindings = cdc();
     const { db, handle } = await openHandle(dir, 'bounds.db');
     try {
@@ -307,7 +314,9 @@ describeIfNative('the versioned CDC bridge', () => {
   });
 
   test('a trimmed prefix is a gap, and trim is busy during a write', async () => {
-    if (!hasCdc()) return;
+    const available = hasCdc();
+    if (process.env.LATTICE_REQUIRE_CDC === '1') expect(available).toBe(true);
+    if (!available) return;
     const bindings = cdc();
     const db = new Database(path.join(dir, 'gap.db'), {
       create: true,
@@ -328,12 +337,10 @@ describeIfNative('the versioned CDC bridge', () => {
       expect(bindings.lattice_cdc_verify_v1?.(handle, originToken())).toBe(CdcResultCode.Gap);
 
       // Trim is refused while a write transaction is open.
-      await db
-        .write(async () => {
-          const busy = Buffer.alloc(8);
-          expect(bindings.lattice_cdc_trim_v1?.(handle, busy)).toBe(CdcResultCode.Busy);
-        })
-        .catch(() => undefined);
+      await db.write(async () => {
+        const busy = Buffer.alloc(8);
+        expect(bindings.lattice_cdc_trim_v1?.(handle, busy)).toBe(CdcResultCode.Busy);
+      });
     } finally {
       await db.close();
     }

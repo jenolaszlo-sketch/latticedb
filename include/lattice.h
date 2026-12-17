@@ -925,8 +925,8 @@ lattice_error lattice_changefeed_trim(lattice_database* db, uint64_t* removed_ou
  * Returns 0. */
 int32_t lattice_cdc_info_v1(uint64_t* bits, uint8_t build_id[32]);
 
-/* Enroll this database for the CDC bridge: assign its durable 16-byte
- * history identity, then enable boundary tracking and anchors, syncing each
+/* Enroll this database for the CDC bridge: enable boundary tracking, then
+ * anchors, then publish the durable 16-byte history identity, syncing each
  * step before the next is observable. The identity is what an anchor means
  * across a reopen, a restore or a clone, and what a caller's token must match.
  *
@@ -947,7 +947,8 @@ int32_t lattice_cdc_enroll_v1(lattice_database* db, const uint8_t history[16]);
  *   24    oldest event held, or 0
  *   32    last sequence assigned, or 0
  *   40    history identity, or zeros when unenrolled
- * A database that is off or unenrolled is described, not failed. */
+ * A database that is off or unenrolled is described, not failed. The buffer
+ * is unchanged if the call fails. */
 int32_t lattice_cdc_status_v1(lattice_database* db, uint8_t status[56]);
 
 /* Copy the greatest retained anchor at or before at_or_before (UINT64_MAX for
@@ -967,8 +968,8 @@ int32_t lattice_cdc_audit_v1(lattice_database* db);
  * 1 exact anchor) and the 89 anchor bytes. Identity, enrollment, retention
  * and position are all checked, and a nonzero position must match the stored
  * anchor exactly, its range and all 89 bytes, recomputed from stored events.
- * A predecessor-only lookup is never accepted. UINT64_MAX is not a position;
- * use lattice_cdc_anchor_v1 to obtain one. */
+ * A predecessor-only lookup is never accepted. Verification of a valid tail
+ * returns OK. Only lattice_cdc_read_v1 returns EMPTY at a valid tail. */
 int32_t lattice_cdc_verify_v1(lattice_database* db, const uint8_t token[106]);
 
 /* Read one complete committed transaction after the verified boundary,

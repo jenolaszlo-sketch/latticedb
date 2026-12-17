@@ -78,4 +78,3 @@ test "SingleRow basic structure" {
     try std.testing.expect(@TypeOf(vtable.close) != void);
     try std.testing.expect(@TypeOf(vtable.deinit) != void);
 }
-

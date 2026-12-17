@@ -641,6 +641,11 @@ fn latestAnchor(trees: store.TreeSet) Error!?Anchor {
     defer iter.deinit();
     const entry = (iter.next() catch |err| return mapBTreeError(err)) orelse return null;
     const anchor = try Anchor.decode(entry.value);
+    if (entry.key.len != anchor_prefix.len + 8 or
+        std.mem.readInt(u64, entry.key[anchor_prefix.len..][0..8], .big) != anchor.last_sequence)
+    {
+        return Error.InvalidRecord;
+    }
     return anchor;
 }
 
@@ -823,6 +828,11 @@ fn anchorAtOrBeforeRaw(trees: store.TreeSet, position: u64) Error!?Anchor {
     defer iter.deinit();
     const entry = (iter.next() catch |err| return mapBTreeError(err)) orelse return null;
     const anchor = try Anchor.decode(entry.value);
+    if (entry.key.len != anchor_prefix.len + 8 or
+        std.mem.readInt(u64, entry.key[anchor_prefix.len..][0..8], .big) != anchor.last_sequence)
+    {
+        return Error.InvalidRecord;
+    }
     return anchor;
 }
 
@@ -950,7 +960,10 @@ pub fn verifyAnchorDigest(trees: store.TreeSet, allocator: Allocator, anchor: An
         if (!ev.compact) return false;
         // An event that cannot be canonicalized in the claimed range fails
         // verification; it must not error out of the audit.
-        const canonical = canonicalEvent(allocator, &ranks, ev.value, &scratch) catch return false;
+        const canonical = canonicalEvent(allocator, &ranks, ev.value, &scratch) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
         digestField(&hasher, @intCast(canonical.len));
         hasher.update(canonical);
         expected += 1;
@@ -1736,6 +1749,8 @@ pub const TransactionWalk = struct {
     /// transaction would run past `max_events`.
     pub fn next(self: *TransactionWalk) WalkError!?TransactionEvent {
         if (self.at_end) return null;
+        // The returned event borrows iterator storage until the next call.
+        if (self.seen != 0) try self.iter.consume();
         const item = (try self.iter.next()) orelse return Error.InvalidRecord;
         if (item.sequence != self.expected) return Error.InvalidRecord;
         if (!item.compact) return error.TrackingUnavailable;
@@ -1756,7 +1771,6 @@ pub const TransactionWalk = struct {
             return out;
         }
         self.expected += 1;
-        self.iter.consume() catch |err| return err;
         return out;
     }
 };

@@ -12,9 +12,7 @@ const changefeed = lattice.stream.changefeed;
 const compat = @import("compat");
 
 const Database = lattice.storage.database.Database;
-const DatabaseConfig = lattice.storage.database.DatabaseConfig;
 const DatabaseError = lattice.storage.database.DatabaseError;
-const Allocator = std.mem.Allocator;
 
 fn cleanup(path: []const u8) void {
     compat.fs.cwd().deleteFile(path) catch {};
@@ -25,8 +23,8 @@ fn cleanup(path: []const u8) void {
     }
 }
 
-fn open(path: []const u8, retention: ?changefeed.Retention) !Database {
-    return try Database.open(std.testing.allocator, path, .{
+fn open(path: []const u8, retention: ?changefeed.Retention) !*Database {
+    return Database.open(std.testing.allocator, path, .{
         .create = true,
         .config = .{ .enable_fts = false, .auto_checkpoint = null, .changefeed_retention = retention },
     });
@@ -43,10 +41,6 @@ fn commitNodes(db: *Database, count: usize, label: ?[]const u8) !void {
 
 fn enroll(db: *Database, history: [16]u8) !void {
     try db.enrollChangefeedCdc(history);
-}
-
-fn status(db: *Database) !changefeed.Status {
-    return try db.changefeedStatus();
 }
 
 fn readAnchor(db: *Database, at: ?u64) !(?changefeed.Anchor) {
@@ -66,276 +60,145 @@ fn audit(db: *Database) !changefeed.AnchorStatus {
     return try changefeed.anchorState(trees, std.testing.allocator);
 }
 
-fn trimBelow(db: *Database, floor: u64) !usize {
+fn trimBelow(db: *Database, floor: u64) !u64 {
     const trees = .{
         .meta = &db.stream_meta_tree.?,
         .events = &db.stream_events_tree.?,
         .offsets = &db.stream_offsets_tree.?,
     };
-    return try changefeed.trimBelow(trees, std.testing.allocator, floor, std.math.maxInt(u64));
+    return (try changefeed.trimBelow(trees, std.testing.allocator, floor, std.math.maxInt(u64))).removed;
 }
-
-// -----------------------------------------------------------------------------
-// Independent ledger: a canonical sequence of operations with the exact event
-// counts and anchor sequences each transaction must produce. The test walks
-// the bridge and asserts the ledger at every step.
-// -----------------------------------------------------------------------------
-
-const LedgerEntry = struct {
-    node_inserts: usize,
-    node_label_adds: usize,
-    label_text: ?[]const u8,
-    expected_events: u64,
-    expected_first_seq: u64,
-    expected_last_seq: u64,
-};
-
-const LEDGER: []const LedgerEntry = &[_]LedgerEntry{
-    .{ .node_inserts = 1, .node_label_adds = 0, .label_text = null, .expected_events = 1, .expected_first_seq = 1, .expected_last_seq = 1 },
-    .{ .node_inserts = 3, .node_label_adds = 0, .label_text = null, .expected_events = 3, .expected_first_seq = 2, .expected_last_seq = 4 },
-    .{ .node_inserts = 1, .node_label_adds = 1, .label_text = "Person", .expected_events = 2, .expected_first_seq = 5, .expected_last_seq = 6 },
-    .{ .node_inserts = 2, .node_label_adds = 0, .label_text = null, .expected_events = 2, .expected_first_seq = 7, .expected_last_seq = 8 },
-};
 
 const HISTORY: [16]u8 = .{ 0x9f, 0x2c, 0x40, 0x11, 0x8b, 0x5e, 0x4d, 0x7a, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18 };
 
-test "cdc bridge: independent ledger with NC01–NC05 negative controls" {
-    const allocator = std.testing.allocator;
+fn origin() [106]u8 {
+    var token = [_]u8{0} ** 106;
+    @memcpy(token[0..16], &HISTORY);
+    return token;
+}
+
+fn verify(db: *Database, token: *const [106]u8) !cdc_wire.Boundary {
+    return cdc_wire.verifyToken(db.streamTreesForStatus().?, std.testing.allocator, token, HISTORY, true, true, cdc_wire.QUOTA_BYTES);
+}
+
+// Interpret the bytes independently of the encoder and changefeed decoder.
+// The transaction ledger uses the IDs returned by graph operations before
+// any CDC path runs, and compile-time expected boundaries.
+test "G01_T01_LEDGER" {
     const path = "cdc_bridge_ledger.ltdb";
     cleanup(path);
     defer cleanup(path);
-
-    var db = try open(path, .keep_all);
+    const db = try open(path, .keep_all);
     defer db.close();
-
-    // Enroll
     try enroll(db, HISTORY);
-    const st1 = try status(db);
-    try std.testing.expect(st1.tracking);
-    try std.testing.expect(st1.anchors);
-    try std.testing.expect(st1.certified_whole);
 
-    // Walk the ledger, reading one transaction at a time
-    var cursor: usize = 0;
-    var token: [cdc_wire.TOKEN_BYTES]u8 = undefined;
-    std.mem.set(&token, 0);
-    @memcpy(token[0..16], &HISTORY);
-    token[16] = cdc_wire.TOKEN_ORIGIN;
+    var ids: [5]u64 = undefined;
+    var writer = try db.beginTransaction(.read_write);
+    ids[0] = try db.createNode(&writer, &.{});
+    ids[1] = try db.createNode(&writer, &.{});
+    try db.commitTransaction(&writer);
 
-    for (LEDGER, 0..) |entry, i| {
-        // Commit the transaction the ledger describes
-        var txn = try db.beginTransaction(.read_write);
-        var ids = try allocator.alloc(u64, entry.node_inserts + entry.node_label_adds);
-        defer allocator.free(ids);
-        for (0..entry.node_inserts) |_| {
-            ids[cursor] = try db.createNode(&txn, if (entry.node_label_adds > 0) &[_][]const u8{entry.label_text.?} else &[_][]const u8{});
-            cursor += 1;
-        }
-        for (0..entry.node_label_adds) |j| {
-            try db.addNodeLabel(&txn, ids[entry.node_inserts + j], entry.label_text.?);
-        }
-        try db.commitTransaction(&txn);
+    writer = try db.beginTransaction(.read_write);
+    _ = try db.createNode(&writer, &.{});
+    try db.abortTransaction(&writer);
+    writer = try db.beginTransaction(.read_write);
+    try db.commitTransaction(&writer);
 
-        // Read the transaction back through the bridge
-        var dst: [1 << 15]u8 = undefined;
-        const boundary = try cdc_wire.verifyToken(
-            .{
-                .meta = &db.stream_meta_tree.?,
-                .events = &db.stream_events_tree.?,
-                .offsets = &db.stream_offsets_tree.?,
-            },
-            allocator,
-            &token,
-            HISTORY,
-            true, // anchors enabled
-            true, // retention on
-            cdc_wire.QUOTA_BYTES,
-        ) catch |err| switch (err) {
-            cdc_wire.WireError.OutOfMemory => return error.OutOfMemory,
-            else => return error.Corrupt,
-        };
+    writer = try db.beginTransaction(.read_write);
+    for (ids[2..]) |*id| id.* = try db.createNode(&writer, &.{});
+    try db.commitTransaction(&writer);
 
-        const batch = try cdc_wire.readBoundedBatch(
-            allocator,
-            .{
-                .meta = &db.stream_meta_tree.?,
-                .events = &db.stream_events_tree.?,
-                .offsets = &db.stream_offsets_tree.?,
-            },
+    var token = origin();
+    var previous = [_]u8{0} ** 32;
+    var bytes: [256]u8 = undefined;
+    const boundaries = [2][2]usize{ .{ 0, 2 }, .{ 2, 5 } };
+    for (boundaries) |pair| {
+        const boundary = try verify(db, &token);
+        const batch = cdc_wire.readBoundedBatch(
+            std.testing.allocator,
+            db.streamTreesForStatus().?,
             db.changefeedResolverForCdc(),
-            &dst,
+            &bytes,
             boundary.start,
-            65536,
+            10,
             cdc_wire.QUOTA_BYTES,
-        ) catch |err| switch (err) {
-            cdc_wire.WireError.OutOfMemory => return error.OutOfMemory,
-            cdc_wire.WireError.BatchLimit => return error.BatchTooLarge,
-            else => return error.Corrupt,
+        ) catch {
+            std.debug.print("G01_LEDGER_BOUNDARY_MISMATCH\n", .{});
+            return error.LedgerBoundaryMismatch;
         };
-
-        // The batch's anchor is the transaction's own certificate
-        try std.testing.expectEqual(batch.first, entry.expected_first_seq);
-        try std.testing.expectEqual(batch.anchor.first_sequence, entry.expected_first_seq);
-        try std.testing.expectEqual(batch.anchor.last_sequence, entry.expected_last_seq);
-        try std.testing.expectEqual(batch.anchor.event_count, entry.expected_events);
-        try std.testing.expectEqual(batch.events, entry.expected_events);
-
-        // The next boundary is the anchor this read returned
-        @memcpy(token[0..16], &HISTORY);
-        token[16] = cdc_wire.TOKEN_ANCHOR;
-        batch.anchor.encode(&token[17..106]);
-
-        // NC01 – drop event: tamper the anchor's digest
-        var tampered_token = token;
-        tampered_token[105] ^= 0x01;
-        const nc01 = cdc_wire.verifyToken(
-            .{
-                .meta = &db.stream_meta_tree.?,
-                .events = &db.stream_events_tree.?,
-                .offsets = &db.stream_offsets_tree.?,
-            },
-            allocator,
-            &tampered_token,
-            HISTORY,
-            true,
-            true,
-            cdc_wire.QUOTA_BYTES,
-        );
-        try std.testing.expectError(cdc_wire.WireError.Mismatch, nc01);
-
-        // NC02 – dup event: fabricate a token with a duplicate sequence range
-        var dup_token = token;
-        const dup_anchor = changefeed.Anchor{
-            .first_sequence = entry.expected_first_seq,
-            .last_sequence = entry.expected_first_seq,
-            .event_count = 1,
-            .previous_digest = [_]u8{0} ** 32,
-            .digest = [_]u8{0} ** 32,
-        };
-        dup_anchor.encode(&dup_token[17..106]);
-        const nc02 = cdc_wire.verifyToken(
-            .{
-                .meta = &db.stream_meta_tree.?,
-                .events = &db.stream_events_tree.?,
-                .offsets = &db.stream_offsets_tree.?,
-            },
-            allocator,
-            &dup_token,
-            HISTORY,
-            true,
-            true,
-            cdc_wire.QUOTA_BYTES,
-        );
-        try std.testing.expectError(cdc_wire.WireError.Mismatch, nc02);
-
-        // NC03 – swap event order: we can't reorder the store, so we check
-        // that a forged anchor with swapped sequences is rejected.
-        var swap_token = token;
-        const swap_anchor = changefeed.Anchor{
-            .first_sequence = entry.expected_last_seq,
-            .last_sequence = entry.expected_first_seq,
-            .event_count = entry.expected_events,
-            .previous_digest = batch.anchor.previous_digest,
-            .digest = batch.anchor.digest,
-        };
-        swap_anchor.encode(&swap_token[17..106]);
-        const nc03 = cdc_wire.verifyToken(
-            .{
-                .meta = &db.stream_meta_tree.?,
-                .events = &db.stream_events_tree.?,
-                .offsets = &db.stream_offsets_tree.?,
-            },
-            allocator,
-            &swap_token,
-            HISTORY,
-            true,
-            true,
-            cdc_wire.QUOTA_BYTES,
-        );
-        try std.testing.expectError(cdc_wire.WireError.Mismatch, nc03);
-
-        // NC04 – split or merge adjacent commits: forge an anchor that
-        // claims a range spanning two transactions
-        if (i + 1 < LEDGER.len) {
-            var merge_token = token;
-            const merge_anchor = changefeed.Anchor{
-                .first_sequence = entry.expected_first_seq,
-                .last_sequence = LEDGER[i + 1].expected_last_seq,
-                .event_count = entry.expected_events + LEDGER[i + 1].expected_events,
-                .previous_digest = batch.anchor.previous_digest,
-                .digest = [_]u8{0} ** 32, // wrong digest for the merged range
-            };
-            merge_anchor.encode(&merge_token[17..106]);
-            const nc04 = cdc_wire.verifyToken(
-                .{
-                    .meta = &db.stream_meta_tree.?,
-                    .events = &db.stream_events_tree.?,
-                    .offsets = &db.stream_offsets_tree.?,
-                },
-                allocator,
-                &merge_token,
-                HISTORY,
-                true,
-                true,
-                cdc_wire.QUOTA_BYTES,
-            );
-            try std.testing.expectError(cdc_wire.WireError.Mismatch, nc04);
+        const frame_count = pair[1] - pair[0];
+        if (batch.used != 89 + frame_count * 17) {
+            std.debug.print("G01_LEDGER_FRAME_COUNT_MISMATCH\n", .{});
+            return error.LedgerFrameCountMismatch;
         }
-
-        // NC05 – accept stale anchor digest: offer an anchor that was valid
-        // but has since been superseded by a later transaction
-        if (i > 0) {
-            // We'll use the previous transaction's anchor (from a prior loop
-            // iteration this would need to be stored; for now test that the
-            // current token's predecessor is accepted but not as the current
-            // position)
-            // The NC05 control is fundamentally: a token naming the previous
-            // boundary must verify but read() from it must return the next
-            // transaction, not skip. That's the existing behavior.
-            // Here we test that a stale anchor's verify succeeds but its
-            // digest is the old one, and the verifier checks the exact range.
-            // A "stale" here means a verified boundary that is not the tail.
-            // The verifier already checks the exact range, so this is
-            // implicitly covered by NC01–NC04.
+        try std.testing.expectEqual(@as(u8, 2), bytes[0]);
+        try std.testing.expectEqual(@as(u64, pair[0] + 1), std.mem.readInt(u64, bytes[1..9], .little));
+        try std.testing.expectEqual(@as(u64, pair[1]), std.mem.readInt(u64, bytes[9..17], .little));
+        try std.testing.expectEqual(@as(u64, frame_count), std.mem.readInt(u64, bytes[17..25], .little));
+        try std.testing.expectEqualSlices(u8, &previous, bytes[25..57]);
+        for (pair[0]..pair[1], 0..) |index, position| {
+            const frame = bytes[89 + position * 17 ..][0..17];
+            if (std.mem.readInt(u64, frame[0..8], .little) != index + 1 or
+                frame[8] != 1 or std.mem.readInt(u64, frame[9..17], .little) != ids[index])
+            {
+                std.debug.print("G01_LEDGER_EVENT_MISMATCH index={d}\n", .{index});
+                return error.LedgerEventMismatch;
+            }
         }
+        @memcpy(&previous, bytes[57..89]);
+        token[16] = 1;
+        @memcpy(token[17..], bytes[0..89]);
     }
-
-    // Tail reads EMPTY
-    var dst: [1 << 15]u8 = undefined;
-    const final_boundary = try cdc_wire.verifyToken(
-        .{
-            .meta = &db.stream_meta_tree.?,
-            .events = &db.stream_events_tree.?,
-            .offsets = &db.stream_offsets_tree.?,
-        },
-        allocator,
-        &token,
-        HISTORY,
-        true,
-        true,
-        cdc_wire.QUOTA_BYTES,
-    ) catch |err| switch (err) {
-        cdc_wire.WireError.OutOfMemory => return error.OutOfMemory,
-        else => return error.Corrupt,
-    };
-    const tail_batch = try cdc_wire.readBoundedBatch(
-        allocator,
-        .{
-            .meta = &db.stream_meta_tree.?,
-            .events = &db.stream_events_tree.?,
-            .offsets = &db.stream_offsets_tree.?,
-        },
+    const tail = try verify(db, &token);
+    try std.testing.expectEqual(@as(?u64, null), tail.start);
+    try std.testing.expectError(error.Empty, cdc_wire.readBoundedBatch(
+        std.testing.allocator,
+        db.streamTreesForStatus().?,
         db.changefeedResolverForCdc(),
-        &dst,
-        final_boundary.start,
-        65536,
+        &bytes,
+        tail.start,
+        10,
         cdc_wire.QUOTA_BYTES,
-    ) catch |err| switch (err) {
-        cdc_wire.WireError.Empty => {}, // expected
-        else => return error.Corrupt,
-    };
-    try std.testing.expect(tail_batch.events == 0);
-    try std.testing.expect(tail_batch.at_tail);
+    ));
+    std.debug.print("G01_PASS G01_T01_LEDGER\n", .{});
+}
+
+test "G01_T01_STALE_ANCHOR" {
+    const path = "cdc_bridge_stale.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    const db = try open(path, .keep_all);
+    defer db.close();
+    try enroll(db, HISTORY);
+    try commitNodes(db, 1, null);
+    const trees = db.streamTreesForStatus().?;
+    const anchor = (try db.readChangefeedAnchor(1)).?;
+    var token = origin();
+    token[16] = 1;
+    anchor.encode(token[17..106]);
+    _ = try verify(db, &token);
+    // Alter the stored event, preserving its framing and the entire anchor
+    // and token. Compact node insert ends with the one-byte nonzero node ID.
+    var key_buf: [changefeed.MAX_KEY_LEN]u8 = undefined;
+    const key = changefeed.encodeKey(&key_buf, 1);
+    const before = (try trees.events.get(key)).?;
+    defer std.testing.allocator.free(before);
+    const changed = try std.testing.allocator.dupe(u8, before);
+    defer std.testing.allocator.free(changed);
+    changed[changed.len - 1] ^= 1;
+    try trees.events.insert(key, changed);
+    const observed = (try trees.events.get(key)).?;
+    defer std.testing.allocator.free(observed);
+    try std.testing.expectEqualSlices(u8, changed, observed);
+    const unchanged = (try db.readChangefeedAnchor(1)).?;
+    var anchor_bytes: [89]u8 = undefined;
+    unchanged.encode(&anchor_bytes);
+    try std.testing.expectEqualSlices(u8, token[17..106], &anchor_bytes);
+    if (verify(db, &token)) |_| {
+        std.debug.print("G01_LEDGER_STALE_ACCEPTED\n", .{});
+        return error.StaleAccepted;
+    } else |err| try std.testing.expectEqual(error.Mismatch, err);
+    std.debug.print("G01_PASS G01_T01_STALE_ANCHOR\n", .{});
 }
 
 // -----------------------------------------------------------------------------
@@ -348,37 +211,35 @@ test "cdc bridge: enrollment order and idempotency" {
     cleanup(path);
     defer cleanup(path);
 
-    var db = try open(path, .keep_all);
-    defer db.close();
+    var db: ?*Database = try open(path, .keep_all);
+    defer if (db) |handle| handle.close();
 
     // Enroll once
-    try enroll(db, HISTORY);
-    const st = try status(db);
-    try std.testing.expect(st.tracking);
-    try std.testing.expect(st.anchors);
-    try std.testing.expect(st.certified_whole);
+    try enroll(db.?, HISTORY);
+    var trees = db.?.streamTreesForStatus().?;
+    try std.testing.expectEqual(@as(?u64, 1), try changefeed.transactionFloor(trees));
+    try std.testing.expect(try changefeed.anchorsEnabled(trees));
 
     // Same identity idempotent
-    try enroll(db, HISTORY);
-    st = try status(db);
-    try std.testing.expect(st.tracking);
-    try std.testing.expect(st.anchors);
-    try std.testing.expect(st.certified_whole);
+    try enroll(db.?, HISTORY);
+    trees = db.?.streamTreesForStatus().?;
+    try std.testing.expectEqual(@as(?u64, 1), try changefeed.transactionFloor(trees));
+    try std.testing.expect(try changefeed.anchorsEnabled(trees));
 
     // Reopen with same identity survives
-    db.close();
+    db.?.close();
+    db = null;
     db = try open(path, .keep_all);
-    st = try status(db);
-    try std.testing.expect(st.tracking);
-    try std.testing.expect(st.anchors);
-    try std.testing.expect(st.certified_whole);
-    const hist = try db.changefeedHistory();
+    trees = db.?.streamTreesForStatus().?;
+    try std.testing.expectEqual(@as(?u64, 1), try changefeed.transactionFloor(trees));
+    try std.testing.expect(try changefeed.anchorsEnabled(trees));
+    const hist = try db.?.changefeedHistory();
     try std.testing.expectEqualSlices(u8, &HISTORY, hist.?);
 
     // Foreign identity refused
     var foreign = HISTORY;
     foreign[15] ^= 0xFF;
-    try std.testing.expectError(changefeed.Error.InvalidRecord, enroll(db, foreign));
+    try std.testing.expectError(changefeed.Error.InvalidRecord, enroll(db.?, foreign));
 
     // A history stored without both flags is refused (not resumed)
     // We can't easily test this without internal access, but the logic is
@@ -395,7 +256,7 @@ test "cdc bridge: trim and audit" {
     cleanup(path);
     defer cleanup(path);
 
-    var db = try open(path, .keep_last(4));
+    const db = try open(path, .{ .keep_last = 4 });
     defer db.close();
     try enroll(db, HISTORY);
 
@@ -426,7 +287,7 @@ test "cdc bridge: trim and audit" {
     try std.testing.expect(anchor != null);
     const latest = anchor.?;
     var token: [cdc_wire.TOKEN_BYTES]u8 = undefined;
-    std.mem.set(&token, 0);
+    @memset(&token, 0);
     @memcpy(token[0..16], &HISTORY);
     token[16] = cdc_wire.TOKEN_ANCHOR;
     latest.encode(&token[17..106]);
@@ -448,23 +309,15 @@ test "cdc bridge: trim and audit" {
         cdc_wire.WireError.OutOfMemory => return error.OutOfMemory,
         else => return error.Corrupt,
     };
-    // The retained tail reads EMPTY
-    try cdc_wire.readBoundedBatch(
+    try std.testing.expectError(error.Empty, cdc_wire.readBoundedBatch(
         allocator,
-        .{
-            .meta = &db.stream_meta_tree.?,
-            .events = &db.stream_events_tree.?,
-            .offsets = &db.stream_offsets_tree.?,
-        },
+        db.streamTreesForStatus().?,
         db.changefeedResolverForCdc(),
         &dst,
         boundary.start,
         65536,
         cdc_wire.QUOTA_BYTES,
-    ) catch |err| switch (err) {
-        cdc_wire.WireError.Empty => {},
-        else => return error.Corrupt,
-    };
+    ));
 }
 
 // -----------------------------------------------------------------------------
@@ -475,38 +328,11 @@ test "cdc bridge: disabled feed" {
     const path = "cdc_bridge_disabled.ltdb";
     cleanup(path);
     defer cleanup(path);
-
-    var db = try open(path, .off);
+    const db = try open(path, .off);
     defer db.close();
-    try enroll(db, HISTORY);
-
-    const st = try status(db);
-    try std.testing.expectEqual(st.retention.mode, changefeed.Retention.off);
-
-    // Verify returns DISABLED
-    var token: [cdc_wire.TOKEN_BYTES]u8 = undefined;
-    std.mem.set(&token, 0);
-    @memcpy(token[0..16], &HISTORY);
-    token[16] = cdc_wire.TOKEN_ORIGIN;
-    const nc = cdc_wire.verifyToken(
-        .{
-            .meta = &db.stream_meta_tree.?,
-            .events = &db.stream_events_tree.?,
-            .offsets = &db.stream_offsets_tree.?,
-        },
-        std.testing.allocator,
-        &token,
-        HISTORY,
-        false, // anchors NOT enabled (retention off disables them)
-        false, // retention off
-        cdc_wire.QUOTA_BYTES,
-    );
-    try std.testing.expectError(cdc_wire.WireError.RetentionOff, nc);
-
-    // Audit returns disabled state
-    const audit_st = try audit(db);
-    try std.testing.expect(!audit_st.enabled);
-    try std.testing.expect(!audit_st.intact);
+    try std.testing.expectError(DatabaseError.ChangefeedOff, enroll(db, HISTORY));
+    try std.testing.expect((try db.changefeedStatus()).retention == .off);
+    try std.testing.expectEqual(@as(?[16]u8, null), try db.changefeedHistory());
 }
 
 // -----------------------------------------------------------------------------
@@ -519,7 +345,7 @@ test "cdc bridge: read-only handle" {
     defer cleanup(path);
 
     // Writer enrolls
-    var writer = try open(path, .keep_all);
+    const writer = try open(path, .keep_all);
     try enroll(writer, HISTORY);
     writer.close();
 
@@ -543,7 +369,7 @@ test "cdc bridge: limits enforced before read" {
     cleanup(path);
     defer cleanup(path);
 
-    var db = try open(path, .keep_all);
+    const db = try open(path, .keep_all);
     defer db.close();
     try enroll(db, HISTORY);
 
@@ -553,7 +379,7 @@ test "cdc bridge: limits enforced before read" {
     try db.commitTransaction(&txn);
 
     var token: [cdc_wire.TOKEN_BYTES]u8 = undefined;
-    std.mem.set(&token, 0);
+    @memset(&token, 0);
     @memcpy(token[0..16], &HISTORY);
     token[16] = cdc_wire.TOKEN_ORIGIN;
 
@@ -645,7 +471,7 @@ test "cdc bridge: anchor lookup and verify" {
     cleanup(path);
     defer cleanup(path);
 
-    var db = try open(path, .keep_all);
+    const db = try open(path, .keep_all);
     defer db.close();
     try enroll(db, HISTORY);
 
@@ -655,21 +481,21 @@ test "cdc bridge: anchor lookup and verify" {
     try commitNodes(db, 3, null);
 
     // Latest anchor
-    var latest = try readAnchor(db, null);
+    const latest = try readAnchor(db, null);
     try std.testing.expect(latest != null);
     try std.testing.expectEqual(latest.?.last_sequence, 6);
 
     // Inside a transaction resolves to preceding boundary
-    var inside = try readAnchor(db, 5);
+    const inside = try readAnchor(db, 5);
     try std.testing.expect(inside != null);
-    try std.testing.expectEqualSlices(u8, &latest.?.digest, &inside.?.digest);
+    try std.testing.expectEqual(@as(u64, 3), inside.?.last_sequence);
 
     // Position 0 is NONE
     const none = try readAnchor(db, 0);
     try std.testing.expect(none == null);
 
     // Exact boundaries
-    const at1 = try readAnchor(db, 3); // after first txn
+    const at1 = try readAnchor(db, 2); // after first txn
     try std.testing.expectEqual(at1.?.first_sequence, 1);
     try std.testing.expectEqual(at1.?.last_sequence, 2);
 
@@ -685,7 +511,7 @@ test "cdc bridge: anchor lookup and verify" {
     var token: [cdc_wire.TOKEN_BYTES]u8 = undefined;
     for ([_]?changefeed.Anchor{ at1, at2, at3 }) |a| {
         if (a) |anchor| {
-            std.mem.set(&token, 0);
+            @memset(&token, 0);
             @memcpy(token[0..16], &HISTORY);
             token[16] = cdc_wire.TOKEN_ANCHOR;
             anchor.encode(&token[17..106]);
@@ -706,7 +532,7 @@ test "cdc bridge: anchor lookup and verify" {
     }
 
     // A predecessor's bytes offered for a later position is MISMATCH
-    std.mem.set(&token, 0);
+    @memset(&token, 0);
     @memcpy(token[0..16], &HISTORY);
     token[16] = cdc_wire.TOKEN_ANCHOR;
     // Forge: take first anchor's bytes but rewrite range to claim last
@@ -727,7 +553,7 @@ test "cdc bridge: anchor lookup and verify" {
     try std.testing.expectError(cdc_wire.WireError.Mismatch, nc);
 
     // Flipped digest byte
-    std.mem.set(&token, 0);
+    @memset(&token, 0);
     @memcpy(token[0..16], &HISTORY);
     token[16] = cdc_wire.TOKEN_ANCHOR;
     latest.?.encode(&token[17..106]);

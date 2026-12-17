@@ -61,6 +61,7 @@ pub const MAX_VALUE_NODES: u64 = 1_000_000;
 /// Why a bounded traversal or encoding could not finish. These are the
 /// bridge's own outcomes; `c_api.zig` maps them to the C result codes.
 pub const WireError = error{
+    Position,
     /// The tree holds a record that is not a complete transaction, or a
     /// stored value violates the grammar.
     Corrupt,
@@ -472,8 +473,8 @@ pub const Boundary = struct {
     kind: u8,
     /// The anchor the token names, or an all-zero anchor for origin.
     anchor: Anchor,
-    /// Where a read of this boundary starts.
-    start: u64,
+    /// Where a read starts, or null at a verified tail.
+    start: ?u64,
 };
 
 /// Resolve a caller's token against the trees and verify it.
@@ -499,7 +500,11 @@ pub fn verifyToken(
     if (!std.mem.eql(u8, token[0..16], &history)) return WireError.HistoryMismatch;
 
     const kind = token[16];
-    if (kind != TOKEN_ORIGIN and kind != TOKEN_ANCHOR) return WireError.Argument;
+    if (kind != TOKEN_ORIGIN and kind != TOKEN_ANCHOR) return WireError.Position;
+    if (!retention_on) return WireError.RetentionOff;
+    if (!enabled_anchors) return WireError.Unenrolled;
+    const tracking = (changefeed.transactionFloor(trees) catch return WireError.Corrupt) orelse
+        return WireError.Unenrolled;
 
     const last = changefeed.lastSequence(trees) catch return WireError.Corrupt;
     const low = changefeed.floor(trees) catch return WireError.Corrupt;
@@ -508,25 +513,23 @@ pub fn verifyToken(
         // Origin is only a boundary the store can certify when the retained
         // history is certified whole from sequence 1.
         if (low != 1) return WireError.Gap;
-        const certified = (changefeed.transactionFloor(trees) catch return WireError.Corrupt) orelse
-            return WireError.Uncertified;
-        if (certified != 1) return WireError.Uncertified;
-        if (!retention_on) return WireError.RetentionOff;
-        if (!enabled_anchors) return WireError.Unenrolled;
-        if (last == 0) return WireError.Empty;
-        return .{ .kind = TOKEN_ORIGIN, .anchor = zeroAnchor(), .start = 1 };
+        if (tracking != 1) return WireError.Uncertified;
+        for (token[17..]) |byte| if (byte != 0) return WireError.Position;
+        if (last != 0) try verifySuccessorStart(trees, allocator, 1, last, quota);
+        return .{ .kind = TOKEN_ORIGIN, .anchor = zeroAnchor(), .start = if (last == 0) null else 1 };
     }
 
     // Exact anchor. The token's 89 bytes must equal the stored anchor for
     // this exact position: a predecessor lookup is never accepted, and an
     // anchor whose transaction the floor cut is a gap.
-    const requested = changefeed.Anchor.decode(token[17..106]) catch return WireError.Contract;
+    const requested = changefeed.Anchor.decode(token[17..106]) catch return WireError.Position;
+    if (requested.last_sequence > last) return WireError.Position;
     if (requested.first_sequence < low) return WireError.Gap;
 
     const stored = (changefeed.anchorAtOrBefore(trees, requested.last_sequence) catch return WireError.Corrupt) orelse
         return WireError.MissingAnchor;
-    if (stored.last_sequence != requested.last_sequence or
-        stored.first_sequence != requested.first_sequence or
+    if (stored.last_sequence != requested.last_sequence) return WireError.MissingAnchor;
+    if (stored.first_sequence != requested.first_sequence or
         stored.event_count != requested.event_count or
         !std.mem.eql(u8, &stored.previous_digest, &requested.previous_digest) or
         !std.mem.eql(u8, &stored.digest, &requested.digest))
@@ -546,10 +549,23 @@ pub fn verifyToken(
         return WireError.Mismatch;
     }
 
-    if (!retention_on) return WireError.RetentionOff;
-    if (!enabled_anchors) return WireError.Unenrolled;
-    if (requested.last_sequence > last) return WireError.Contract;
-    return .{ .kind = TOKEN_ANCHOR, .anchor = stored, .start = requested.last_sequence + 1 };
+    const start: ?u64 = if (requested.last_sequence == last) null else requested.last_sequence + 1;
+    if (start) |sequence| try verifySuccessorStart(trees, allocator, sequence, last, quota);
+    return .{ .kind = TOKEN_ANCHOR, .anchor = stored, .start = start };
+}
+
+fn verifySuccessorStart(trees: TreeSet, allocator: Allocator, start: u64, last: u64, quota: usize) WireError!void {
+    var budget = QuotaAllocator.init(allocator, quota);
+    var walk = changefeed.TransactionWalk.init(budget.allocator(), trees, start, last, 1) catch |err| switch (err) {
+        error.OutOfMemory => return if (budget.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
+        else => return WireError.Corrupt,
+    };
+    defer walk.deinit();
+    const event = walk.next() catch |err| switch (err) {
+        error.OutOfMemory => return if (budget.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
+        else => return WireError.Corrupt,
+    };
+    if (event == null) return WireError.Corrupt;
 }
 
 fn zeroAnchor() Anchor {
@@ -593,21 +609,24 @@ pub fn readBoundedBatch(
     trees: TreeSet,
     resolver: changefeed.Resolver,
     dst: []u8,
-    start: u64,
+    start: ?u64,
     max_events: usize,
     quota: usize,
 ) WireError!BoundedBatch {
     var quota_state = QuotaAllocator.init(allocator, quota);
     const quota_allocator = quota_state.allocator();
 
-    if (dst.len < ANCHOR_BYTES) return WireError.Argument;
+    if (dst.len < CAPACITY_MIN or dst.len > CAPACITY_MAX or
+        max_events < MAX_EVENTS_MIN or max_events > MAX_EVENTS_MAX) return WireError.Argument;
+    const first = start orelse return WireError.Empty;
+    const last = changefeed.lastSequence(trees) catch return WireError.Corrupt;
 
     var writer = FrameWriter.init(dst[ANCHOR_BYTES..]);
     var walk = changefeed.TransactionWalk.init(
         quota_allocator,
         trees,
-        start,
-        changefeed.lastSequence(trees) catch return WireError.Corrupt,
+        first,
+        last,
         max_events,
     ) catch |err| switch (err) {
         error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
@@ -616,19 +635,15 @@ pub fn readBoundedBatch(
     defer walk.deinit();
 
     var events: u64 = 0;
-    var nodes: u64 = 0;
-    var first: u64 = 0;
 
     while (true) {
         const next = walk.next() catch |err| switch (err) {
             error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
             error.BatchTooLarge => return WireError.BatchLimit,
             else => return WireError.Corrupt,
-        };
-        const event_bytes = next.?.bytes;
-        const sequence = next.?.sequence;
-
-        if (events == 0) first = sequence;
+        } orelse break;
+        const event_bytes = next.bytes;
+        const sequence = next.sequence;
 
         const event = changefeed.decode(event_bytes) catch return WireError.Corrupt;
 
@@ -650,18 +665,27 @@ pub fn readBoundedBatch(
         };
 
         try encodeEventFrame(&writer, sequence, event, symbol_name);
-        nodes += 1;
         events += 1;
     }
 
-    if (events == 0) return WireError.Empty;
-
-    // The anchor is derived from the transaction just read, so it is that
-    // transaction's own certificate and cannot name a different range.
-    const anchor = changefeed.anchorForRange(trees, quota_allocator, first, events) catch |err| switch (err) {
+    if (events == 0) return WireError.Corrupt;
+    const end = first + (events - 1);
+    const anchor = (changefeed.anchorAtOrBefore(trees, end) catch return WireError.Corrupt) orelse
+        return WireError.Corrupt;
+    if (anchor.first_sequence != first or anchor.last_sequence != end or anchor.event_count != events)
+        return WireError.Corrupt;
+    var previous = [_]u8{0} ** 32;
+    if (first > 1) {
+        const predecessor = (changefeed.anchorAtOrBefore(trees, first - 1) catch return WireError.Corrupt) orelse
+            return WireError.Corrupt;
+        if (predecessor.last_sequence != first - 1) return WireError.Corrupt;
+        previous = predecessor.digest;
+    }
+    if (!std.mem.eql(u8, &previous, &anchor.previous_digest)) return WireError.Corrupt;
+    if (!(changefeed.verifyAnchorDigest(trees, quota_allocator, anchor) catch |err| switch (err) {
         error.OutOfMemory => return if (quota_state.overflowed) WireError.QuotaLimit else WireError.OutOfMemory,
         else => return WireError.Corrupt,
-    };
+    })) return WireError.Corrupt;
 
     var anchor_buf: [ANCHOR_BYTES]u8 = undefined;
     anchor.encode(&anchor_buf);
@@ -672,7 +696,7 @@ pub fn readBoundedBatch(
         .first = first,
         .used = ANCHOR_BYTES + writer.used(),
         .events = events,
-        .at_tail = walk.at_end,
+        .at_tail = end == last,
     };
 }
 
