@@ -67,6 +67,12 @@ TS_CASES = (
     "a trimmed prefix is a gap, and trim is busy during a write",
 )
 LEGACY_TESTS = ("unit", "library-unit", "cli-args", "cli-keys", "cli-main", "integration", "crash", "fuzz")
+# Measured on macos-15-arm64 (run 50228211941): integration 1763.9 s, crash 865.1 s,
+# unit 326.4 s, library-unit 108.1 s; every other suite under 11 s. Bounds give the
+# slowest measured suite 1.36x headroom instead of one shared arbitrary ceiling.
+LEGACY_TIMEOUTS = {"unit": 900, "library-unit": 900, "cli-args": 900, "cli-keys": 900,
+                   "cli-main": 900, "integration": 2400, "crash": 1800, "fuzz": 900}
+LEGACY_STALL_TIMEOUT = 600
 NATIVE_COMMANDS = (
     "zig-version", "format", "managed-build", "managed-fast-build", "managed-fast-repeat", "c-layout",
     "legacy-build", "t01-build", "t01-run", "h1-build", "h1-run", "legacy-test-build", *LEGACY_TESTS,
@@ -327,11 +333,11 @@ def run_native(cell, work, assets, observed):
                  environment=env)
     for name in LEGACY_TESTS:
         executable = legacy_prefix / "bin" / (f"g01-legacy-{name}" + (".exe" if rid == "win-x64" else ""))
-        # The integration suite alone runs 620 witnesses; hosted macOS ARM64
-        # runners complete it in roughly a quarter hour, past the default
-        # 720 s bound that killed it mid-run (exit -9). 1800 s bounds a hung
-        # suite while leaving every observed legitimate runtime ample margin.
-        output = cell.execute(name, [executable], directory=ROOT, environment=env, timeout=1800)
+        # Measured per-suite bounds (see LEGACY_TIMEOUTS); the stall watcher kills a
+        # suite whose progress log has been silent for LEGACY_STALL_TIMEOUT seconds,
+        # which the Zig test runners demonstrably avoid while tests are completing.
+        output = cell.execute(name, [executable], directory=ROOT, environment=env,
+                              timeout=LEGACY_TIMEOUTS[name], stall_timeout=LEGACY_STALL_TIMEOUT)
         counts = zig_regression_report(output)
         put_json(cell.path / f"{name}-cases.json", counts)
         cell.attach(f"{name}-cases.json")
@@ -557,7 +563,7 @@ def expectations(name):
     if name in TARGETS:
         return dict.fromkeys(NATIVE_COMMANDS), ("ABI", *T01, *H1)
     if name == "controls":
-        return {"controls": None}, ("gate-controls",)
+        return {"controls": None, "controls-resumable": None}, ("gate-controls", "resumable-controls")
     if name == "mutations":
         return MUTATION_COMMANDS, tuple(MUTATIONS)
     witness_names = PYTHON_CASES if name in PY_CELLS else {
@@ -618,6 +624,8 @@ def replay_primary(path, result, name, identity, assets):
     elif name == "controls":
         require(re.search(r"Ran 14 tests", log("controls")) and re.search(r"^OK\s*$", log("controls"), re.MULTILINE),
                 "qualification rejection controls incomplete")
+        require(re.search(r"^OK\s*$", log("controls-resumable"), re.MULTILINE),
+                "resumable aggregation controls incomplete")
     elif name == "mutations":
         report = load_json(artifact("mutation.json"))
         require(set(report.get("controls", {})) == set(MUTATIONS), "missing mutation records")
@@ -667,26 +675,164 @@ def go_report(output, required=None):
         require({name for _, name in terminal} == {required}, "Go managed build-ID witness absent")
 
 
-def check_aggregate(base, assets, identity, result_path):
-    outcomes = {}
-    providers = {name: os.environ.get(f"{name.upper()}_RESULT") for name in
-                 ("control", "linux", "native", "binding", "mutation")}
-    names = [*TARGETS, *BINDING_COMMANDS, "controls", "mutations"]
+CELL_JOB_NAMES = {"linux-x64": "Native linux-x64", "win-x64": "Native win-x64",
+                  "osx-arm64": "Native osx-arm64", "controls": "controls", "mutations": "mutations"}
+CELL_RUNNER_LABELS = {"linux-x64": ["ubuntu-24.04"], "win-x64": ["windows-2025"],
+                      "osx-arm64": ["macos-15"], "controls": ["ubuntu-24.04"],
+                      "mutations": ["ubuntu-24.04"]}
+IDENTITY_BIND_FIELDS = ("repository", "commit", "tree", "workflow", "run")
+
+
+def job_name(cell):
+    return CELL_JOB_NAMES.get(cell, f"G01 {cell}")
+
+
+def cell_labels(cell):
+    return CELL_RUNNER_LABELS.get(cell, ["ubuntu-24.04"])
+
+
+class JobsClient:
+    """Read-only GitHub Actions job access for receipt provenance verification.
+
+    Used only when evidence from more than one attempt of the same run contributes
+    to the verdict, or to classify a missing cell. Every method fails closed:
+    unverifiable provenance raises instead of assuming.
+    """
+
+    def __init__(self):
+        import urllib.request
+        self.repository = os.environ["GITHUB_REPOSITORY"]
+        self.run_id = os.environ["GITHUB_RUN_ID"]
+        token = os.environ.get("GITHUB_TOKEN")
+        if not token:
+            raise Rejected("provenance verification requires GITHUB_TOKEN")
+        self.token = token
+        self.api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        self._jobs = {}
+
+    def _get(self, path):
+        import urllib.request
+        request = urllib.request.Request(
+            f"{self.api}{path}", headers={"Authorization": f"Bearer {self.token}",
+                                          "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+
+    def attempt_jobs(self, attempt):
+        if attempt not in self._jobs:
+            data = self._get(f"/repos/{self.repository}/actions/runs/{self.run_id}"
+                             f"/attempts/{attempt}/jobs?per_page=100")
+            self._jobs[attempt] = data.get("jobs", [])
+        return self._jobs[attempt]
+
+    def job_view(self, cell, attempt):
+        name = job_name(cell)
+        for job in self.attempt_jobs(attempt):
+            if job.get("name") == name:
+                return {"conclusion": job.get("conclusion"), "steps": len(job.get("steps") or []),
+                        "labels": list(job.get("labels") or []), "id": job.get("id")}
+        return None
+
+    def acquisition_blocked(self, cell, attempt):
+        view = self.job_view(cell, attempt)
+        if view is None:
+            return False
+        if view["conclusion"] == "cancelled" and view["steps"] == 0:
+            return True
+        return False
+
+
+def find_receipt(base, name):
+    found = []
+    for path in base.iterdir():
+        if path.is_dir() and re.fullmatch(rf"g01-\d+-{re.escape(name)}", path.name):
+            found.append(path)
+    require(len(found) == 1, f"{name}: expected exactly one receipt across all attempts, "
+                             f"found {[p.name for p in sorted(found)]}")
+    return found[0]
+
+
+def reconcile_identity(path, identity, name):
+    recorded = load_json(path / "identity.json")
+    mismatched = [field for field in IDENTITY_BIND_FIELDS if recorded.get(field) != identity.get(field)]
+    require(not mismatched, f"{name}: receipt identity mismatch on {mismatched}")
+    attempt = recorded.get("attempt")
+    require(isinstance(attempt, str) and re.fullmatch(r"\d+", attempt),
+            f"{name}: invalid attempt identity")
+    return dict(identity, attempt=attempt)
+
+
+def classify_missing(client, cell, current_attempt):
+    """Truthfully classify why a required cell has no admissible receipt."""
+    if client is None:
+        return "unclassified-missing-evidence"
+    try:
+        seen = []
+        for attempt in range(1, int(current_attempt) + 1):
+            view = client.job_view(cell, str(attempt))
+            if view is None:
+                continue
+            if view["conclusion"] == "cancelled" and view["steps"] == 0:
+                seen.append(f"attempt {attempt}: runner not acquired (cancelled, 0 executed steps)")
+            elif view["conclusion"] == "success":
+                seen.append(f"attempt {attempt}: job succeeded but evidence rejected")
+            elif view["conclusion"] is None:
+                seen.append(f"attempt {attempt}: job incomplete")
+            else:
+                seen.append(f"attempt {attempt}: job {view['conclusion']}")
+        return "; ".join(seen) if seen else "no producing job found in any attempt"
+    except (OSError, ValueError, KeyError) as error:
+        return f"classification unavailable ({error})"
+
+
+def check_aggregate(base, assets, identity, result_path, names=None, client=None, providers=None):
+    names = names if names is not None else [*TARGETS, *BINDING_COMMANDS, "controls", "mutations"]
+    if providers is None:
+        providers = {name: os.environ.get(f"{name.upper()}_RESULT") for name in
+                     ("control", "linux", "native", "binding", "mutation")}
+    outcomes, provenance = {}, {}
     for name in names:
         expected, witnesses = expectations(name)
         try:
-            path = base / f"g01-{identity['attempt']}-{name}"
-            result = verify_cell(path, identity, name, expected, witnesses)
-            replay_primary(path, result, name, identity, assets)
+            path = find_receipt(base, name)
+            cell_identity = reconcile_identity(path, identity, name)
+            result = verify_cell(path, cell_identity, name, expected, witnesses)
+            replay_primary(path, result, name, cell_identity, assets)
             outcomes[name] = "pass"
+            provenance[name] = {"attempt": cell_identity["attempt"], "receipt": path.name}
         except (Rejected, KeyError, TypeError, ValueError, OSError) as error:
             outcomes[name] = str(error)
-    accepted = all(status == "pass" for status in outcomes.values()) and all(
-        status == "success" for status in providers.values()
-    )
+    cross_attempt = any(provenance[name]["attempt"] != identity["attempt"]
+                        for name in outcomes if outcomes[name] == "pass")
+    if cross_attempt:
+        # Same-candidate multi-attempt aggregation: every admitted cell must be
+        # provenance-verified against the producing job of its own attempt, on the
+        # contracted runner class. Unverifiable provenance rejects.
+        try:
+            if client is None:
+                client = JobsClient()
+            for name in [cell for cell, status in outcomes.items() if status == "pass"]:
+                view = client.job_view(name, provenance[name]["attempt"])
+                require(view is not None and view["conclusion"] == "success",
+                        f"{name}: producing job in attempt {provenance[name]['attempt']} "
+                        f"does not corroborate the receipt")
+                require(set(cell_labels(name)) <= set(view["labels"]),
+                        f"{name}: receipt produced on unauthorized runner {view['labels']}")
+        except (Rejected, KeyError, TypeError, ValueError, OSError) as error:
+            for name in [cell for cell, status in outcomes.items() if status == "pass"]:
+                outcomes[name] = f"{name}: provenance verification failed: {error}"
+    elif not all(status == "success" for status in providers.values()):
+        for name, status in outcomes.items():
+            if status == "pass":
+                outcomes[name] = f"{name}: provider outcomes rejected: {providers}"
+    accepted = all(status == "pass" for status in outcomes.values())
+    missing = {name: classify_missing(client, name, identity["attempt"])
+               for name, status in outcomes.items() if status != "pass"}
     put_json(result_path, {"identity": identity, "requiredCells": names, "actualCells": outcomes,
-                           "providerOutcomes": providers, "passed": accepted})
-    require(accepted, f"mandatory evidence rejected: {outcomes} / {providers}")
+                           "cellProvenance": provenance, "missingCellClassification": missing,
+                           "providerOutcomes": providers, "multiAttempt": bool(cross_attempt),
+                           "passed": accepted})
+    require(accepted, f"mandatory evidence rejected: {outcomes} / {missing or providers}")
 
 
 def main():
@@ -716,6 +862,9 @@ def main():
             output = cell.execute("controls", [sys.executable, "-B", ROOT / "scripts/qualification/test_g01_gate.py"])
             require(re.search(r"Ran 14 tests", output) and re.search(r"^OK\s*$", output, re.MULTILINE), "incomplete control execution")
             observed["gate-controls"] = "passed"
+            output = cell.execute("controls-resumable", [sys.executable, "-B", ROOT / "scripts/qualification/test_g01_resumable.py"])
+            require(re.search(r"^OK\s*$", output, re.MULTILINE), "incomplete resumable-aggregation control execution")
+            observed["resumable-controls"] = "passed"
         elif args.cell == "mutations":
             run_mutations(cell, work, observed)
         else:
