@@ -8,6 +8,8 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
+import time
 
 
 class Rejected(RuntimeError):
@@ -87,6 +89,32 @@ def terminate(process):
         process.kill()
 
 
+def watch_stall(log_path, process, stall_timeout, stalled_flag):
+    """Kill a still-running process whose primary log has grown for too long.
+
+    The child writes its own progress to the log, so a silent log means no
+    observable progress. A stalled flag lets the caller classify the outcome
+    distinctly from the overall timeout.
+    """
+    last_size = None
+    last_change = time.time()
+    while process.poll() is None:
+        time.sleep(5)
+        if process.poll() is not None:
+            return
+        try:
+            size = log_path.stat().st_size
+        except OSError:
+            continue
+        if size != last_size:
+            last_size = size
+            last_change = time.time()
+        elif time.time() - last_change >= stall_timeout:
+            stalled_flag.append(True)
+            terminate(process)
+            return
+
+
 class Cell:
     def __init__(self, path, identity, name):
         self.path = path
@@ -103,7 +131,8 @@ class Cell:
         self.report["files"][filename] = sha(path)
         return path
 
-    def execute(self, name, args, *, directory=None, environment=None, timeout=720, expected=None):
+    def execute(self, name, args, *, directory=None, environment=None, timeout=720, expected=None,
+                stall_timeout=None):
         require(name not in self.report["commands"], f"duplicate command {name}")
         args = [str(arg) for arg in args]
         executable = shutil.which(args[0])
@@ -111,12 +140,20 @@ class Cell:
             args = [os.environ["COMSPEC"], "/d", "/s", "/c", subprocess.list2cmdline(args)]
         log = self.path / f"{name}.log"
         result = {"argv": args, "exit": None, "status": "not-started", "expected": expected}
+        started = time.time()
+        result["startedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))
+        watcher = None
+        stalled = []
         with log.open("xb") as stream:
             try:
                 process = subprocess.Popen(
                     args, cwd=directory, env=environment, stdout=stream, stderr=subprocess.STDOUT,
                     start_new_session=os.name != "nt",
                 )
+                if stall_timeout:
+                    watcher = threading.Thread(target=watch_stall, args=(log, process, stall_timeout, stalled),
+                                               daemon=True)
+                    watcher.start()
                 try:
                     result["exit"] = process.wait(timeout=timeout)
                     result["status"] = run_status(result["exit"])
@@ -124,8 +161,15 @@ class Cell:
                     result["status"] = "timeout"
                     terminate(process)
                     result["exit"] = process.wait(timeout=20)
+                finally:
+                    if watcher is not None:
+                        watcher.join(timeout=10)
+                if stalled and result["status"] in ("failed", "aborted"):
+                    result["status"] = "stalled"
             except OSError as error:
                 stream.write(str(error).encode())
+        result["finishedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))
+        result["elapsedSeconds"] = round(time.time() - started, 3)
         self.report["files"][log.name] = sha(log)
         self.report["commands"][name] = result
         data = log.read_text(encoding="utf-8", errors="replace")
