@@ -327,7 +327,11 @@ def run_native(cell, work, assets, observed):
                  environment=env)
     for name in LEGACY_TESTS:
         executable = legacy_prefix / "bin" / (f"g01-legacy-{name}" + (".exe" if rid == "win-x64" else ""))
-        output = cell.execute(name, [executable], directory=ROOT, environment=env)
+        # The integration suite alone runs 620 witnesses; hosted macOS ARM64
+        # runners complete it in roughly a quarter hour, past the default
+        # 720 s bound that killed it mid-run (exit -9). 1800 s bounds a hung
+        # suite while leaving every observed legitimate runtime ample margin.
+        output = cell.execute(name, [executable], directory=ROOT, environment=env, timeout=1800)
         counts = zig_regression_report(output)
         put_json(cell.path / f"{name}-cases.json", counts)
         cell.attach(f"{name}-cases.json")
