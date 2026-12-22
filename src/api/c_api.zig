@@ -3174,6 +3174,18 @@ pub fn lattice_cdc_info_v1(bits: ?*u64, build_id: ?*[32]u8) callconv(.c) i32 {
 /// rather than replaced, because replacing one would strand every anchor
 /// already written against it. Only a writable, quiescent, unenrolled
 /// database with no retained events may enroll.
+///
+/// Enrollment additionally requires a durable storage configuration: a
+/// file-backed database whose write-ahead log exists and whose page manager
+/// holds the file lock. An in-memory database, one opened without a WAL, or
+/// one whose page manager does not hold the lock cannot host the bridge,
+/// because the durable history identity and the anchored sequence would have
+/// nowhere to persist. That refusal is reported as UNSUPPORTED (-2), the
+/// taxonomy's classification for a configuration this operation does not
+/// support, so a caller can correct the configuration instead of reading a
+/// generic protocol failure. Within this function the storage layer reports
+/// that precondition as DatabaseError.InvalidArgument and as nothing else,
+/// so the mapping below is exact and does not reclassify any other failure.
 pub fn lattice_cdc_enroll_v1(db: ?*lattice_database, history: ?*const [16]u8) callconv(.c) i32 {
     const bytes = history orelse return CdcResult.argument.code();
     const db_handle = acquireDb(db) orelse return CdcResult.argument.code();
@@ -3193,6 +3205,11 @@ pub fn lattice_cdc_enroll_v1(db: ?*lattice_database, history: ?*const [16]u8) ca
         error.AnchorMismatch => return CdcResult.mismatch.code(),
         error.OutOfMemory => return CdcResult.memory.code(),
         error.InvalidRecord => return CdcResult.corrupt.code(),
+        // The durable-storage precondition of enrollChangefeedCdc (in-memory
+        // VFS, absent WAL, or unheld file lock) is the only source of
+        // InvalidArgument reachable here, so it is a known unsupported
+        // configuration, not an unknown protocol failure.
+        error.InvalidArgument => return CdcResult.unsupported.code(),
         else => |e| return mapDatabaseErrorCdc(e).code(),
     };
     return CdcResult.ok.code();

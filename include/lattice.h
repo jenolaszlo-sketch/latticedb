@@ -913,6 +913,13 @@ lattice_error lattice_changefeed_trim(lattice_database* db, uint64_t* removed_ou
  *   -13  READ_ONLY   -14  IO           -15 MEMORY
  *   -16  PROTOCOL (unknown or impossible; fail closed)
  *
+ * UNSUPPORTED (-2) reports a configuration or option this operation does not
+ * support (for enrollment, a database storage mode the bridge cannot host),
+ * so a caller can correct it. PROTOCOL (-16) is reserved for a condition the
+ * library cannot otherwise classify; it fails closed and carries no
+ * configuration guidance. A known precondition refusal is never reported as
+ * PROTOCOL.
+ *
  * On any result other than OK, no output is consumed and `used`/`removed`
  * are zero. Nothing is written past the boundary a call reports.
  * ========================================================================== */
@@ -933,7 +940,15 @@ int32_t lattice_cdc_info_v1(uint64_t* bits, uint8_t build_id[32]);
  * Only a writable, quiescent, unenrolled database with no retained events may
  * enroll. The same completed identity is idempotent; a foreign identity is
  * refused rather than replaced. Returns GAP when a retained prefix may begin
- * mid-transaction and must be reconciled from a trusted snapshot instead. */
+ * mid-transaction and must be reconciled from a trusted snapshot instead.
+ *
+ * Enrollment also requires a durable storage configuration: the database must
+ * be file-backed, its write-ahead log must exist, and its page manager must
+ * hold the file lock. An in-memory database, one opened without a WAL, or one
+ * whose lock is not held cannot host the bridge, and enrollment reports
+ * UNSUPPORTED (-2) for such a configuration. That is a configuration refusal,
+ * not a protocol failure and not a silent no-op: the database is left
+ * unenrolled and no output is consumed. */
 int32_t lattice_cdc_enroll_v1(lattice_database* db, const uint8_t history[16]);
 
 /* Report the bridge's view of this history into status[56]:
