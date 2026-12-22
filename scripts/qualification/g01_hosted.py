@@ -37,6 +37,10 @@ H1 = ("G01_H1_ENROLLMENT_SYNC_CUTS", "G01_H1_ACKNOWLEDGED_COMMIT_REOPEN")
 C_CASES = tuple("C_ABI_" + key for key in (
     "info", "managed_fresh_default", "null_arguments", "enroll_and_identity", "read_against_a_ledger", "limits",
     "anchor_and_verify", "audit_and_trim", "disabled_feed", "read_only_handle",
+    # F-03 reconciliation: the durable-storage enrollment precondition reports
+    # UNSUPPORTED (-2), rolled-back transactions contribute nothing, and the
+    # fresh-process recovery witness proves durability across a process boundary.
+    "in_memory_enrollment", "no_wal_enrollment", "no_lock_enrollment", "rollback_exclusion",
 ))
 PYTHON_CASES = (
     "test_reports_every_v1_capability_bit_and_no_reserved_bit",
@@ -75,7 +79,8 @@ LEGACY_TIMEOUTS = {"unit": 900, "library-unit": 900, "cli-args": 900, "cli-keys"
 LEGACY_STALL_TIMEOUT = 600
 NATIVE_COMMANDS = (
     "zig-version", "format", "managed-build", "managed-fast-build", "managed-fast-repeat", "c-layout",
-    "legacy-build", "t01-build", "t01-run", "h1-build", "h1-run", "legacy-test-build", *LEGACY_TESTS,
+    "legacy-build", "t01-build", "t01-run", "h1-build", "h1-run", "cabi-compile", "cabi-run",
+    "cabi-recovery-create", "cabi-recovery-verify", "legacy-test-build", *LEGACY_TESTS,
 )
 BINDING_COMMANDS = {
     "cabi": ("cc-version", "c-compile", "c-abi"),
@@ -329,6 +334,42 @@ def run_native(cell, work, assets, observed):
         output = cell.execute(f"{label}-run", [executable], directory=work, environment=env)
         observed.update(named_passes(output, required))
 
+    # Direct public C ABI consumer coverage on this platform. The suite is
+    # compiled with the same pinned Zig toolchain that produced the asset and
+    # linked against that asset's shared library, with the library copied next
+    # to the test binary, so the receipt proves which native library this
+    # platform actually loaded and exercised through the public header.
+    cabi_dir = work / "cabi"
+    cabi_dir.mkdir()
+    cabi_binary = cabi_dir / ("cdc-abi.exe" if rid == "win-x64" else "cdc-abi")
+    cell.execute("cabi-compile", [zig, "cc", "-std=c11", "-I", "include",
+                                  "tests/cdc_abi.c", "-o", cabi_binary, library],
+                 directory=ROOT, environment=env)
+    shutil.copyfile(library, cabi_dir / filename)
+    cabi_env = env | {
+        "LATTICE_CDC_EXPECTED_BUILD_ID": build_id,
+        "LATTICE_CDC_TEST_DIR": str(cabi_dir),
+    }
+    if rid == "linux-x64":
+        cabi_env["LD_LIBRARY_PATH"] = str(cabi_dir)
+    elif rid == "osx-arm64":
+        cabi_env["DYLD_LIBRARY_PATH"] = str(cabi_dir)
+    cabi_output = cell.execute("cabi-run", [cabi_binary], directory=cabi_dir, environment=cabi_env)
+    observed.update(named_passes(cabi_output, C_CASES))
+    # Fresh-process durability witness. Phase two is a separate process that
+    # reopens the database with create disabled, so neither retained process
+    # memory nor an accidental recreation can explain the result.
+    recovery_path = cabi_dir / "cdc_abi_recovery.ltdb"
+    create_output = cell.execute("cabi-recovery-create",
+                                 [cabi_binary, "recover-create", str(recovery_path)],
+                                 directory=cabi_dir, environment=cabi_env)
+    require("CDC_RECOVERY_CREATE_OK" in create_output, "recovery create did not complete")
+    verify_output = cell.execute("cabi-recovery-verify",
+                                 [cabi_binary, "recover-verify", str(recovery_path)],
+                                 directory=cabi_dir, environment=cabi_env)
+    require("CDC_RECOVERY_VERIFY_OK" in verify_output, "recovery verify did not complete")
+    observed["C_ABI_RECOVERY"] = "passed"
+
     cell.execute("legacy-test-build", [zig, "build", "g01-legacy-tests", "--prefix", legacy_prefix, *legacy],
                  environment=env)
     for name in LEGACY_TESTS:
@@ -561,7 +602,7 @@ def run_mutations(cell, work, observed):
 
 def expectations(name):
     if name in TARGETS:
-        return dict.fromkeys(NATIVE_COMMANDS), ("ABI", *T01, *H1)
+        return dict.fromkeys(NATIVE_COMMANDS), ("ABI", *T01, *H1, *C_CASES, "C_ABI_RECOVERY")
     if name == "controls":
         return {"controls": None, "controls-resumable": None}, ("gate-controls", "resumable-controls")
     if name == "mutations":
@@ -612,6 +653,11 @@ def replay_primary(path, result, name, identity, assets):
         artifact("abi-layout.o")
         named_passes(log("t01-run"), T01)
         named_passes(log("h1-run"), H1)
+        named_passes(log("cabi-run"), C_CASES)
+        require("CDC_RECOVERY_CREATE_OK" in log("cabi-recovery-create"),
+                f"{name}: fresh-process recovery create evidence missing")
+        require("CDC_RECOVERY_VERIFY_OK" in log("cabi-recovery-verify"),
+                f"{name}: fresh-process recovery verify evidence missing")
         adjudication = load_adjudication()
         for command in LEGACY_TESTS:
             counts = zig_regression_report(log(command))

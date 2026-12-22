@@ -57,10 +57,29 @@ static const uint8_t HISTORY[16] = {
     0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18
 };
 
-static char path_buf[256];
+static char path_buf[512];
+
+/* Fixture databases live under a scratch directory. The qualification harness
+ * points LATTICE_CDC_TEST_DIR at an isolated directory; otherwise the platform
+ * temporary directory is used. This keeps the suite runnable on Windows as well
+ * as POSIX without a hard-coded path separator, and keeps every fixture inside
+ * the runner's owned scratch rather than a shared, world-writable /tmp. */
+static const char *scratch_dir(void) {
+    const char *env = getenv("LATTICE_CDC_TEST_DIR");
+    if (env && env[0] != '\0') return env;
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    if (tmp && tmp[0] != '\0') return tmp;
+    tmp = getenv("TMP");
+    if (tmp && tmp[0] != '\0') return tmp;
+    return ".";
+#else
+    return "/tmp";
+#endif
+}
 
 static const char *scratch_path(const char *name) {
-    snprintf(path_buf, sizeof(path_buf), "/tmp/cdc_abi_%s.ltdb", name);
+    snprintf(path_buf, sizeof(path_buf), "%s/cdc_abi_%s.ltdb", scratch_dir(), name);
     return path_buf;
 }
 
@@ -707,6 +726,239 @@ static void test_read_only_handle(void) {
     remove_file(path);
 }
 
+/* ------------------------------------------------------------------ */
+/* The durable-storage precondition of enrollment (F-03 reconciliation) */
+/* ------------------------------------------------------------------ */
+
+/* The CDC bridge needs durable storage for its history identity and anchored
+ * sequences. An in-memory database cannot host it. Enrollment must refuse such
+ * a configuration with UNSUPPORTED (-2) - the taxonomy's classification for a
+ * configuration the operation does not support - and not with the generic
+ * PROTOCOL (-16) fail-closed bucket. The database is left unenrolled. */
+static void test_in_memory_enrollment(void) {
+    lattice_database *db = NULL;
+    lattice_open_options_v5 options;
+    memset(&options, 0, sizeof(options));
+    options.struct_size = sizeof(options);
+    options.create = true;
+    options.enable_wal = true;
+    options.lock = true;
+    options.cache_size_mb = 32;
+    options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_ALL;
+    lattice_error rc = lattice_open_v5(":memory:", &options, &db);
+    check_eq(rc, LATTICE_OK, "an in-memory database opens");
+    if (rc != LATTICE_OK) return;
+
+    uint8_t history[16];
+    memcpy(history, HISTORY, 16);
+    check_eq(lattice_cdc_enroll_v1(db, history), CDC_UNSUPPORTED,
+             "in-memory enrollment reports UNSUPPORTED, not PROTOCOL");
+
+    uint8_t status[56];
+    memset(status, 0, sizeof(status));
+    check_eq(lattice_cdc_status_v1(db, status), CDC_OK, "the refused database still reports status");
+    check_eq(status[1], 0, "boundary tracking is still off after the refusal");
+    check_eq(status[2], 0, "anchors are still off after the refusal");
+
+    lattice_close(db);
+}
+
+/* A file-backed database opened without a write-ahead log has nowhere to make
+ * the enrollment durable. Enrollment reports UNSUPPORTED for it too. */
+static void test_no_wal_enrollment(void) {
+    const char *path = scratch_path("nowal");
+    remove_file(path);
+    lattice_database *db = NULL;
+    lattice_open_options_v5 options;
+    memset(&options, 0, sizeof(options));
+    options.struct_size = sizeof(options);
+    options.create = true;
+    options.enable_wal = false;
+    options.lock = true;
+    options.cache_size_mb = 32;
+    options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_ALL;
+    lattice_error rc = lattice_open_v5(path, &options, &db);
+    check_eq(rc, LATTICE_OK, "a database opens without a WAL");
+    if (rc != LATTICE_OK) return;
+
+    uint8_t history[16];
+    memcpy(history, HISTORY, 16);
+    check_eq(lattice_cdc_enroll_v1(db, history), CDC_UNSUPPORTED,
+             "enrollment without a WAL reports UNSUPPORTED");
+
+    lattice_close(db);
+    remove_file(path);
+}
+
+/* A database whose page manager does not hold the file lock cannot guarantee
+ * the exclusivity enrollment's durable transitions require. It reports
+ * UNSUPPORTED as well. */
+static void test_no_lock_enrollment(void) {
+    const char *path = scratch_path("nolock");
+    remove_file(path);
+    lattice_database *db = NULL;
+    lattice_open_options_v5 options;
+    memset(&options, 0, sizeof(options));
+    options.struct_size = sizeof(options);
+    options.create = true;
+    options.enable_wal = true;
+    options.lock = false;
+    options.cache_size_mb = 32;
+    options.changefeed_retention = LATTICE_CHANGEFEED_RETENTION_ALL;
+    lattice_error rc = lattice_open_v5(path, &options, &db);
+    check_eq(rc, LATTICE_OK, "a database opens without the file lock");
+    if (rc != LATTICE_OK) return;
+
+    uint8_t history[16];
+    memcpy(history, HISTORY, 16);
+    check_eq(lattice_cdc_enroll_v1(db, history), CDC_UNSUPPORTED,
+             "enrollment without the file lock reports UNSUPPORTED");
+
+    lattice_close(db);
+    remove_file(path);
+}
+
+/* A rolled-back transaction contributes nothing to the bridge: the committed
+ * transaction is captured whole, the rolled-back one leaves no event and
+ * consumes no sequence, and the next commit continues the sequence. */
+static void test_rollback_exclusion(void) {
+    const char *path = scratch_path("rollback");
+    remove_file(path);
+    lattice_database *db = open_db(path);
+
+    uint8_t history[16];
+    memcpy(history, HISTORY, 16);
+    check_eq(lattice_cdc_enroll_v1(db, history), CDC_OK, "enrollment for the rollback test succeeds");
+
+    commit_nodes(db, 1, 0, NULL);
+
+    lattice_txn *txn = NULL;
+    check_eq(lattice_begin(db, LATTICE_TXN_READ_WRITE, &txn), LATTICE_OK, "the rolled-back transaction begins");
+    lattice_node_id id;
+    check_eq(lattice_node_create(txn, NULL, &id), LATTICE_OK, "the rolled-back transaction creates a node");
+    check_eq(lattice_rollback(txn), LATTICE_OK, "the rollback succeeds");
+
+    static uint8_t buffer[1 << 20];
+    uint8_t token[106];
+    make_token(history, NULL, token);
+    uint64_t used = 0;
+    int rc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &used);
+    check_eq(rc, CDC_OK, "the read after a rollback succeeds");
+    wire_event events[16];
+    long events_read = decode_batch(buffer, used, events, 16);
+    check(events_read == 1, "only the committed transaction's event is captured");
+    check_u64(le64(buffer + 1), 1, "the committed transaction starts at sequence 1");
+    check_u64(le64(buffer + 9), 1, "the rolled-back node consumed no sequence");
+
+    commit_nodes(db, 1, 0, NULL);
+    make_token(history, buffer, token);
+    uint64_t used2 = 0;
+    rc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &used2);
+    check_eq(rc, CDC_OK, "the second read succeeds");
+    check_u64(le64(buffer + 1), 2, "the next transaction starts at sequence 2");
+
+    lattice_close(db);
+    remove_file(path);
+}
+
+/* ------------------------------------------------------------------ */
+/* Fresh-process recovery: a two-phase durable witness                */
+/* ------------------------------------------------------------------ */
+
+/* Phase one of the recovery witness. It creates and enrolls a database,
+ * commits one transaction, and closes it. Run as its own process so the second
+ * phase cannot observe anything this process retained in memory. */
+static int recover_create(const char *path) {
+    remove_file(path);
+    lattice_database *db = open_db(path);
+    uint8_t history[16];
+    memcpy(history, HISTORY, 16);
+    if (lattice_cdc_enroll_v1(db, history) != CDC_OK) {
+        fprintf(stderr, "recover-create: enrollment failed\n");
+        return 1;
+    }
+    commit_nodes(db, 2, 0, NULL);
+    if (lattice_close(db) != LATTICE_OK) {
+        fprintf(stderr, "recover-create: close failed\n");
+        return 1;
+    }
+    printf("CDC_RECOVERY_CREATE_OK %s\n", path);
+    return 0;
+}
+
+/* Phase two of the recovery witness, run as a fresh process. It reopens the
+ * database with create disabled, so a database that was not persisted fails the
+ * open rather than being silently recreated. It verifies the enrollment and the
+ * committed transaction survived without re-enrolling, then reads the tail. */
+static int recover_verify(const char *path) {
+    lattice_database *db = NULL;
+    lattice_open_options_v5 options;
+    memset(&options, 0, sizeof(options));
+    options.struct_size = sizeof(options);
+    options.create = false;
+    options.enable_wal = true;
+    options.lock = true;
+    options.cache_size_mb = 32;
+    lattice_error rc = lattice_open_v5(path, &options, &db);
+    if (rc != LATTICE_OK) {
+        fprintf(stderr, "recover-verify: reopen failed (%d): the database was not persisted\n", (int)rc);
+        return 1;
+    }
+
+    uint8_t status[56];
+    memset(status, 0, sizeof(status));
+    if (lattice_cdc_status_v1(db, status) != CDC_OK) {
+        fprintf(stderr, "recover-verify: status failed after reopen\n");
+        lattice_close(db);
+        return 1;
+    }
+    if (status[1] != 1 || status[2] != 1) {
+        fprintf(stderr, "recover-verify: bridge not enrolled after reopen (tracking=%d anchors=%d)\n",
+                status[1], status[2]);
+        lattice_close(db);
+        return 1;
+    }
+    uint8_t history[16];
+    memcpy(history, HISTORY, 16);
+    if (memcmp(status + 40, history, 16) != 0) {
+        fprintf(stderr, "recover-verify: the history identity did not persist\n");
+        lattice_close(db);
+        return 1;
+    }
+
+    static uint8_t buffer[1 << 20];
+    uint8_t token[106];
+    make_token(history, NULL, token);
+    uint64_t used = 0;
+    int crc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &used);
+    if (crc != CDC_OK) {
+        fprintf(stderr, "recover-verify: the committed transaction did not read back (%d)\n", crc);
+        lattice_close(db);
+        return 1;
+    }
+    wire_event events[16];
+    long events_read = decode_batch(buffer, used, events, 16);
+    if (events_read != 2) {
+        fprintf(stderr, "recover-verify: expected 2 persisted events, read %ld\n", events_read);
+        lattice_close(db);
+        return 1;
+    }
+
+    make_token(history, buffer, token);
+    uint64_t tail_used = 0;
+    crc = lattice_cdc_read_v1(db, token, 65536, buffer, sizeof(buffer), &tail_used);
+    if (crc != CDC_EMPTY) {
+        fprintf(stderr, "recover-verify: the tail did not read EMPTY (%d)\n", crc);
+        lattice_close(db);
+        return 1;
+    }
+
+    lattice_close(db);
+    remove_file(path);
+    printf("CDC_RECOVERY_VERIFY_OK\n");
+    return 0;
+}
+
 #define RUN_CASE(name) do { \
     const int initial_checks = checks; \
     const int initial_failures = failures; \
@@ -747,7 +999,13 @@ static void test_managed_fresh_default(void) {
     remove_file(path);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* The recovery witness runs as two separate processes so neither can see
+     * what the other retained in memory. The harness invokes each phase
+     * explicitly; without those arguments the full in-process suite runs. */
+    if (argc == 3 && strcmp(argv[1], "recover-create") == 0) return recover_create(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "recover-verify") == 0) return recover_verify(argv[2]);
+
     printf("cdc_abi: exercising the v1 C ABI against isolated fixtures\n");
 
     RUN_CASE(info);
@@ -760,6 +1018,10 @@ int main(void) {
     RUN_CASE(audit_and_trim);
     RUN_CASE(disabled_feed);
     RUN_CASE(read_only_handle);
+    RUN_CASE(in_memory_enrollment);
+    RUN_CASE(no_wal_enrollment);
+    RUN_CASE(no_lock_enrollment);
+    RUN_CASE(rollback_exclusion);
 
     printf("cdc_abi: %d checks, %d failures\n", checks, failures);
     if (failures != 0) {

@@ -5,8 +5,13 @@ on:
     branches:
       - cdc/v1-native-bridge-s01-g01-corrective-requalification-01
       - cdc/v1-native-bridge-g01-hosted-optimization-01
+      # LATTICEDB-CDC-NATIVE-CONTRACT-RECONCILIATION-01: the isolated native
+      # corrective candidate. Qualification runs on this branch only; it never
+      # feeds the qualified baseline branches above.
+      - commission/latticedb-cdc-native-contract-reconciliation-01
     paths-ignore:
       - 'docs/evidence/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
