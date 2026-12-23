@@ -4,6 +4,7 @@
   "nativeRepository": "https://github.com/jenolaszlo-sketch/latticedb.git",
   "assuranceBranch": "commission/latticedb-cdc-native-contract-independent-assurance-01",
   "assuranceBranchBase": "3912699d6bb4d3be13326a5324c6fb9a2eddce6e",
+  "independentEvidenceSeal": "5d8352ccd33d1da791b8d15092eb55ad41fabd31",
   "governingRevisions": {
     "protectedNativeBaseline": "684fd053c11a349ed283dcec2f459540e1c9cfb7",
     "protectedNativeBaselineTree": "f5391c63927a89e053d38cba3e4dee8dff7cb26b",
