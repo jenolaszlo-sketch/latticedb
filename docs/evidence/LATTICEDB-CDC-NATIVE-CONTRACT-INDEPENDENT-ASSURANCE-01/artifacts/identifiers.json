@@ -1,0 +1,140 @@
+{
+  "commission": "LATTICEDB-CDC-NATIVE-CONTRACT-INDEPENDENT-ASSURANCE-01",
+  "generatedUtc": "2026-12-23T00:00:00Z",
+  "nativeRepository": "https://github.com/jenolaszlo-sketch/latticedb.git",
+  "assuranceBranch": "commission/latticedb-cdc-native-contract-independent-assurance-01",
+  "assuranceBranchBase": "3912699d6bb4d3be13326a5324c6fb9a2eddce6e",
+  "governingRevisions": {
+    "protectedNativeBaseline": "684fd053c11a349ed283dcec2f459540e1c9cfb7",
+    "protectedNativeBaselineTree": "f5391c63927a89e053d38cba3e4dee8dff7cb26b",
+    "protectedNativeBaselineHeaderSha256": "c26921a3c0a7c73172b12ef60989b9fe5f8971802ca6d84a89f4db424298e1db",
+    "correctiveFixCommit": "8829c1a9f144a59eaf6432c0d76a40f31fe8b943",
+    "correctiveFixTree": "0e87596b75b8e729674fb636bd3b1526a9cb0ec1",
+    "qualificationCandidate": "461d4e5b1b2f4ffe40026e836589932d6994a627",
+    "qualificationCandidateTree": "1983bce870ea76ad6019f943fd866dfc21c8333d",
+    "qualificationCandidateHeaderSha256": "DFCD9B1FBF3B43B368A681B6FD9C10B246C2C61BD857812BFD4DEED7207A9F67",
+    "predecessorEvidenceSeal": "3912699d6bb4d3be13326a5324c6fb9a2eddce6e",
+    "predecessorEvidenceSealTree": "534894f57b3ee4be82e4b28803f33efd8192b809",
+    "managedS02G02Baseline": "9425c53e1e9907855e2ad1b0340f8350cea29f2e",
+    "managedTerminalS03Candidate": "a6c05af7b7220398dea3398492adad975658f904",
+    "correctedManagedImplementation": "e68fcf7ba21226bb241489d447d01447b3c16aa5",
+    "managedRemediationEvidenceSeal": "9db0218df593ebce9cdc565b6a32dcb59c8d5e2a",
+    "managedAcceptanceTerminalRevision": "4a27c29e97965f084fef665f76f892463f221db6",
+    "citedInvestigationCommit": {
+      "value": "47ab79bc5303eaf5c3efaa67ac83f6792789701f",
+      "status": "recovered-and-verified",
+      "repository": "https://github.com/jenolaszlo-sketch/lattice-db-sharp.git",
+      "branch": "commission/latticedbsharp-cdc-s03-g03-native-boundary-root-cause-investigation-01",
+      "note": "seals the hosted witness matrix logs (cdc-witness-{linux-x64,osx-arm64,win-x64}.log + managed-witness logs); predecessor cited it without repository attribution; initially misclassified unrecoverable by a native-fork-scoped search, corrected by this commission (finding F-IA-02)"
+    },
+    "citedInvestigationRun": {
+      "value": "50706661225",
+      "status": "recovered-and-verified",
+      "repository": "jenolaszlo-sketch/lattice-db-sharp",
+      "workflow": "CDC enrollment boundary investigation witness",
+      "jobs": "witness-linux-x64, witness-macos-arm64, witness-windows-x64 - all success",
+      "headCommit": "a69bf077fdaf9b778ceada8cc9f06eab6343e4b3",
+      "note": "baseline executable witness matrix; sealed logs verified: cdc_enroll(:memory:) rc=-16 on all three platforms, 0 failures; additionally superseded by this commission's independent executable baseline reproduction"
+    }
+  },
+  "toolchain": {
+    "zig": "0.16.0",
+    "winX64ArchiveSha256": "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e",
+    "winX64CompilerSha256": "086ce9d47ba42f33a514e1a6e04eb1d4a8fa1d75e0868e0213caad447c91e864",
+    "archiveDigestVerified": true,
+    "compilerMatchesPredecessorHostedManifest": true
+  },
+  "localBuildsWinX64": {
+    "candidate": {
+      "sourceCommit": "461d4e5b1b2f4ffe40026e836589932d6994a627",
+      "buildId": "a7f2566b1471db4f149c7df1658292eb7601da5aa31dade858d7a84f4d099e54",
+      "buildManifest": "predecessor hosted win-x64 build-input.json reproduced byte-for-byte",
+      "librarySha256": "ba36cc6c5aa4aab5b1d67410b7a5c2a9604ab42d568620d6220f09174e80b139",
+      "librarySize": 3680256,
+      "note": "same size as the hosted win-x64 artifact; binary hash differs across hosts (OBS-IA-1); embedded build-id binds identical build inputs"
+    },
+    "baseline": {
+      "sourceCommit": "684fd053c11a349ed283dcec2f459540e1c9cfb7",
+      "buildId": "e8238a7d25c86df59bc2020c060a9db6de5e050a867281cce0ab4efe8c94f340",
+      "librarySha256": "131438ceb71003e9b2592da3cc41bf1c2c7c5727e10524e5f9be525fde53fe30",
+      "librarySize": 3680256
+    }
+  },
+  "localExecutionsWinX64": {
+    "predSuiteCandidate": "14/14 witnesses, 258 checks, 0 failures",
+    "predSuiteBaseline": "11/14 witnesses, 3 failures (got -16, expected -2) x3 - F-03 identity discrimination",
+    "predRecoveryCandidate": "CDC_RECOVERY_CREATE_OK + CDC_RECOVERY_VERIFY_OK (two processes)",
+    "t01Candidate": "13/13 pass",
+    "h1Candidate": "2/2 pass",
+    "nwSuiteCandidate": "14 in-process witnesses, 269 checks, 0 failures; build-id assertion passed",
+    "nwSuiteBaseline": "269 checks, 8 failures - all F-03 identity assertions (got -16); 261 checks identical to candidate",
+    "nw11Recovery": "NW_RECOVERY_CREATE_OK + NW_RECOVERY_VERIFY_OK (two processes, create=false reopen)",
+    "nw16Crash": "NW_CRASH_CREATE_ARMED, TerminateProcess exit 3, NW_CRASH_VERIFY_OK (fresh-process WAL replay)",
+    "f03ProbeBaseline": "in_memory=-16, no_wal=-16, no_lock=-16, supported=0",
+    "f03ProbeCandidate": "in_memory=-2, no_wal=-2, no_lock=-2, supported=0",
+    "binaryExportVerification": "win baseline/candidate/hosted + linux hosted + osx hosted: all 8 CDC exports present; win baseline==candidate export sets identical"
+  },
+  "predecessorHostedQualification": {
+    "workflow": "cdc-qualification.yml",
+    "runId": "51017105375",
+    "candidateCommit": "461d4e5b1b2f4ffe40026e836589932d6994a627",
+    "verdict": "success (attempt 2; attempt 1 osx-arm64 cancelled runner-non-acquisition 0 steps, aggregate re-run)",
+    "perRidArtifacts": {
+      "linux-x64": {
+        "runner": "ubuntu-24.04",
+        "attempt": 1,
+        "receiptArtifact": "g01-1-linux-x64",
+        "librarySha256": "4c29bb21758df5e4aeb28c4cb11bcc4148b640dc49084dce3f6b5a9de33d795e",
+        "buildId": "66abdbb0f37eccb396fc42b3dfc319687488f0cdeb458c38d18fa4c6ca090181",
+        "hashRecomputedHere": true
+      },
+      "win-x64": {
+        "runner": "windows-2025",
+        "attempt": 1,
+        "receiptArtifact": "g01-1-win-x64",
+        "librarySha256": "3bc86ebd988ac79a8cf28ff3181970c72c8fd53a7b125b2457160f2c5c9169a5",
+        "buildId": "a7f2566b1471db4f149c7df1658292eb7601da5aa31dade858d7a84f4d099e54",
+        "hashRecomputedHere": true
+      },
+      "osx-arm64": {
+        "runner": "macos-15",
+        "attempt": 2,
+        "receiptArtifact": "g01-2-osx-arm64",
+        "librarySha256": "9f2d33ee5218ce89cfc5ca31865092a76c00c35b1f621fcb03c53f92e65874e8",
+        "buildId": "3701c6f56242be3a43df77f35a75157ef453490a3b79f2fee23c10470f9e3d8a",
+        "hashRecomputedHere": true
+      }
+    }
+  },
+  "independentHostedQualification": {
+    "workflow": "cdc-qualification.yml (workflow_dispatch)",
+    "runId": "51198785615",
+    "branch": "commission/latticedb-cdc-native-contract-independent-assurance-01",
+    "headCommit": "3912699d6bb4d3be13326a5324c6fb9a2eddce6e",
+    "productionSourceEquivalence": "non-docs/evidence paths byte-identical to candidate 461d4e5 (3912699 adds docs/evidence only; this package adds docs/evidence only)",
+    "attempt1": "controls/mutations/linux-x64/win-x64/7 bindings success; osx-arm64 cancelled (runner non-acquisition, 0 executed steps); aggregate re-run pending osx",
+    "attempt2": "osx-arm64 re-run + aggregate re-run (result recorded in 10-cross-platform-hosted.md at seal)",
+    "perRidArtifacts": "PENDING-AT-SEAL"
+  },
+  "managedInspection": {
+    "mapper": "src/LatticeDbSharp/Interop/NativeCdc.cs: -2 => Unsupported (line 187), -16 => Protocol (line 201), unknown => Protocol fail-closed (line 202)",
+    "failingWitness": "tests/LatticeDbSharp.IntegrationTests/CdcBehavioralTests.cs:459-469 Enroll_cdc_rejected_on_in_memory_database (assertions lines 466-467; XML doc ~447-453) - identical at e68fcf7 and 4a27c29",
+    "docSurface": "src/LatticeDbSharp/LatticeDatabase.cs:876-884 EnrollCdc XML remarks (version-conditional -16 statement; present at 4a27c29, absent at e68fcf7)",
+    "nativePin": "Directory.Build.props:17-18 LatticeDbNativeCommit=684fd053c11a349ed283dcec2f459540e1c9cfb7",
+    "adoptionDisposition": "AD-2 (independently confirmed)"
+  },
+  "findings": {
+    "F-IA-01": "Minor - predecessor SHA256SUMS manifest seals CRLF working-tree bytes; not reproducible from committed LF blobs on a clean checkout; content verified equivalent modulo EOL (14/14)",
+    "F-IA-02": "Minor - predecessor-cited investigation run 50706661225 and commit 47ab79bc currently unrecoverable; substantively superseded by this commission's executable baseline reproduction; predecessor report transparently recorded the admission-gated local re-run",
+    "F-IA-03": "Minor (pre-existing, not introduced by the candidate) - lattice_cdc_trim_v1 header comment says removed 'may be NULL' but the CDC domain implementation returns ARGUMENT (-1); identical at baseline; recorded, not repaired (commission boundary)",
+    "OBS-IA-1": "Observation - hosted win-x64 library not byte-reproducible across hosts (same size/build inputs/build-id; different hash); cross-host hash identity not required for ABI compatibility",
+    "OBS-IA-2": "Observation - hosted build-input manifest field 'archiveSha256' carries the archive extension string ('zip') due to harness field indexing; the actual per-platform archive digests are enforced at toolchain installation (install_zig digest requirement) and verified here",
+    "OBS-IA-3": "Observation - the new InvalidArgument mapping arm's exactness depends on the precondition remaining the sole InvalidArgument source within the enrollment path; statically verified true at the candidate; in-code comment records the dependency; future changes to enrollChangefeedCdc/helpers should re-validate"
+  },
+  "disposition": {
+    "terminalNativeQualification": "PENDING-AT-SEAL (see 13-findings-gates-disposition.md)",
+    "f03IndependentClosure": "PENDING-AT-SEAL",
+    "managedAdoption": "AD-2 - withheld pending applicable qualification",
+    "managedAdaptationReadiness": "PENDING-AT-SEAL"
+  }
+}
